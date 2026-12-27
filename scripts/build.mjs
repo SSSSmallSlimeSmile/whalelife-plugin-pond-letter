@@ -7,6 +7,7 @@ import { build } from "esbuild";
 import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { WEB_ASSETS } from "../src/web-assets.ts";
 
 const root = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const dist = join(root, "dist");
@@ -18,12 +19,21 @@ const copies = [
   ["LICENSE-ADDITIONAL", "LICENSE-ADDITIONAL"],
   ["NOTICE.md", "NOTICE.md"],
   ["THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"],
-  ["web/index.html", "web/index.html"],
-  ["web/app.js", "web/app.js"],
-  ["web/style.css", "web/style.css"],
+  ...Object.keys(WEB_ASSETS).map((name) => [`web/${name}`, `web/${name}`]),
 ];
 
 async function main() {
+  const packageJson = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+  const sourceManifest = await readFile(join(root, "plugin.yaml"), "utf8");
+  const sourceId = /^id:\s*(\S+)\s*$/m.exec(sourceManifest)?.[1];
+  const sourceVersion = /^version:\s*(\S+)\s*$/m.exec(sourceManifest)?.[1];
+  if (sourceId !== "pond-letter") {
+    throw new Error(`plugin.yaml 的 ID 不是 pond-letter：${sourceId ?? "(空)"}`);
+  }
+  if (!sourceVersion || packageJson.version !== sourceVersion) {
+    throw new Error(`package.json 版本 ${packageJson.version ?? "(空)"} 与 plugin.yaml 版本 ${sourceVersion ?? "(空)"} 不一致`);
+  }
+
   await rm(dist, { recursive: true, force: true });
   await mkdir(dist, { recursive: true });
 
@@ -60,8 +70,9 @@ async function main() {
   await writeFile(join(dist, "BUILD.json"), JSON.stringify({ packages }, null, 2) + "\n", "utf8");
 
   const manifest = await readFile(join(dist, "plugin.yaml"), "utf8");
-  if (!/^id:\s*pond-letter\s*$/m.test(manifest) || !/^version:\s*0\.1\.7\s*$/m.test(manifest)) {
-    throw new Error("dist/plugin.yaml 的 ID 或版本与构建脚本不一致");
+  if (!new RegExp(`^id:\\s*${sourceId}\\s*$`, "m").test(manifest)
+      || !new RegExp(`^version:\\s*${sourceVersion.replaceAll(".", "\\.")}\\s*$`, "m").test(manifest)) {
+    throw new Error("dist/plugin.yaml 的 ID 或版本与源码清单不一致");
   }
   console.log(`Built ${dist}`);
   console.log(`Bundled packages (${packages.length}): ${packages.join(", ")}`);

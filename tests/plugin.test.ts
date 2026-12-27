@@ -75,7 +75,9 @@ async function hostContext(files: MemoryFiles) {
       ...sessions.api,
       registerContextProvider(provider: any) {
         contextProvider = provider;
-        return () => {};
+        return () => {
+          contextProvider = undefined;
+        };
       },
     },
     personas: { list: () => [{ id: "p1", name: "鲸鲸", model: null }] },
@@ -285,4 +287,18 @@ test("临时工具异常返回合法回执而不是抛出", async () => {
   const badEmail = await block.run({ email: 42 }, { permission: "full" });
   assert.equal(badEmail.ok, false);
   assert.equal(badEmail.status, "failed");
+});
+
+test("插件入口 disposer 注销上下文提供者且重复清理安全", async () => {
+  const files = new MemoryFiles();
+  const host = await hostContext(files);
+  await apply(host.ctx);
+  assert.equal(typeof host.getProvider(), "function");
+  assert.ok(host.disposers.length >= 2);
+
+  for (const dispose of host.disposers) dispose();
+  assert.equal(host.getProvider(), undefined);
+
+  for (const dispose of host.disposers) dispose();
+  assert.equal(host.getProvider(), undefined);
 });

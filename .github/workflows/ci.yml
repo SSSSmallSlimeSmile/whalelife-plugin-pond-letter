@@ -1,49 +1,120 @@
+# Copyright (c) 2026 Pond Letter contributors.
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
+    paths-ignore:
+      - ".github/ISSUE_TEMPLATE/**"
+      - "docs/**"
   pull_request:
+    paths-ignore:
+      - ".github/ISSUE_TEMPLATE/**"
+      - "docs/**"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  WHALELIFE_REF: v0.1.40
+
 jobs:
   verify:
-    name: Verify (${{ matrix.os }})
+    name: 测试与构建（${{ matrix.name }}）
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+          - name: win32-x64
+            os: windows-latest
     steps:
-      - name: Checkout
+      - name: 检出插件仓
         uses: actions/checkout@v4
 
-      - name: Use Node.js 24
+      - name: 准备 Node.js 24
         uses: actions/setup-node@v4
         with:
           node-version: "24"
           cache: npm
 
-      - name: Install dependencies
-        run: npm ci
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
 
-      - name: Type check
+      - name: 类型检查
         run: npm run check
 
-      - name: Run tests
+      - name: 运行全部自动化测试
         run: npm test
 
-      - name: Build plugin
+      - name: 构建插件
         run: npm run build
 
-      - name: Reject native binary extensions in portable bundle
+      - name: 校验发行目录
+        run: node .github/scripts/verify-dist.ts
+
+  package:
+    name: 打包预览与独立校验
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出插件仓
+        uses: actions/checkout@v4
+
+      - name: 检出固定版本的 WhaleLife 主仓
+        uses: actions/checkout@v4
+        with:
+          repository: iinukami/whalelife
+          ref: ${{ env.WHALELIFE_REF }}
+          path: whalelife
+          fetch-depth: 1
+
+      - name: 准备 Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            whalelife/package-lock.json
+
+      - name: 安装插件构建依赖
+        run: npm ci --no-audit --no-fund
+
+      - name: 构建插件
+        run: npm run build
+
+      - name: 安装宿主打包工具依赖
+        working-directory: whalelife
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
+      - name: 使用官方打包器生成并校验预览包
         run: >-
-          node -e "const fs=require('node:fs'),p=require('node:path');
-          const bad=[]; const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true})){
-          const f=p.join(d,e.name); if(e.isDirectory()) walk(f);
-          else if(/\.(exe|dll|node|so(?:\.\d+)*|dylib)$/i.test(e.name)) bad.push(f);}};
-          walk('dist'); if(bad.length){console.error(bad.join('\n'));process.exit(1);}"
+          node .github/scripts/build-package.ts
+          --whalelife whalelife
+          --dist dist
+          --out release-preview
+
+      - name: 上传打包预览与校验清单
+        uses: actions/upload-artifact@v4
+        with:
+          name: pond-letter-${{ github.sha }}-preview
+          path: |
+            release-preview/pond-letter-*.wlpkg.gz
+            release-preview/package-metadata.json
+          if-no-files-found: error
+          retention-days: 7

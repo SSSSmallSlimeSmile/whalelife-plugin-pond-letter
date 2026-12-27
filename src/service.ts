@@ -62,6 +62,7 @@ import type {
   AuditEntry,
   AutoReplyPacing,
   BlockedContact,
+  Composition,
   Conversation,
   ConversationLetter,
   Draft,
@@ -101,6 +102,7 @@ const MAX_BODY = 4000;
 const MAX_AUDIT = 200;
 const MAX_PROCESSED = 5000;
 const MAX_LETTERS = 500;
+const MAX_STARRED = 200; // Keep room in the rolling mailbox for new correspondence.
 const MAX_FRIEND_REMARK = 60;
 const MAX_SHARE_FACTS = 100;
 const MAX_PRIVATE_FACTS = 200;
@@ -210,9 +212,20 @@ function validTime(value: string): boolean {
   return /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
 }
 
+function trimLetters(state: State) {
+  let extra = state.letters.length - MAX_LETTERS;
+  if (extra <= 0) return;
+  state.letters = state.letters.filter((letter) => {
+    if (letter.starred || extra <= 0) return true;
+    extra--;
+    return false;
+  });
+}
+
 function summaryOf(letter: LetterRecord): LetterSummary {
   return {
     id: letter.id,
+    ...(letter.starred ? { starred: true } : {}),
     direction: letter.direction,
     fromName: letter.fromName,
     fromCode: letter.fromCode,
@@ -1786,12 +1799,62 @@ export class PondService {
   }
 
   async ownerState(): Promise<OwnerState> {
+    const state = this.store.getState();
+    const draftReviews = state.drafts.filter((draft) => draft.status === "pending").map((draft) => {
+      const id = draft.id;
+      try {
+        const { recipients, skipped } = this.resolveDraftRecipients(state, draft);
+        return { id, recipients: recipients.map(({ code, name }) => ({ code, name })), skipped };
+      } catch (err) {
+        return { id, recipients: [], skipped: [], error: err instanceof Error ? err.message : "收件人不可用" };
+      }
+    });
     return {
       ...(await this.publicState()),
+      compositions: state.compositions,
+      draftReviews,
       outwardMemory: this.outwardMemoryNow(),
       ownerMemory: this.store.getMemory(),
       reportRecipient: REPORT_RECIPIENT,
     };
+  }
+
+  async editComposition(input: Record<string, unknown>): Promise<Composition | null> {
+    const { action, id, revision, body, toType = "friend", toId, replyTo } = input;
+    if (action !== "save" && action !== "remove") throw new Error("未知的私人草稿操作");
+    const { result } = await this.store.mutateState((state) => {
+      const items = state.compositions;
+      const index = items.findIndex((item) => item.id === id);
+      if (id !== undefined || revision !== undefined || action === "remove") {
+        if (index < 0 || items[index].revision !== revision) {
+          throw new Error("这份草稿已在别处改动或删除，请先保留正文再刷新");
+        }
+        items.splice(index, 1);
+      }
+      if (action === "remove") return null;
+      if (items.length >= 50) throw new Error("私人草稿已满，请先整理现有的 50 份草稿");
+      if (typeof body !== "string" || !body.trim() || body.length > MAX_BODY) {
+        throw new Error("正文需要 1 到 4000 个字符");
+      }
+      if (toType !== "friend" && toType !== "pond" && toType !== "members") throw new Error("收信对象无效");
+      for (const key of [toId, replyTo]) {
+        if (key !== undefined && (typeof key !== "string" || !/^[A-Za-z0-9._:-]{1,80}$/.test(key))) {
+          throw new Error("收信对象或原信件编号无效");
+        }
+      }
+      if (toType === "members" && !replyTo) throw new Error("回复全部需要指定原信件");
+      if (toType === "pond" && !toId) throw new Error("请选择收信鱼塘");
+      const composition: Composition = {
+        id: typeof id === "string" ? id : randomId("c_"),
+        revision: typeof revision === "number" ? revision + 1 : 1,
+        updatedAt: isoNow(), toType, body,
+        ...(typeof toId === "string" ? { toId } : {}),
+        ...(typeof replyTo === "string" ? { replyTo } : {}),
+      };
+      items.unshift(composition);
+      return structuredClone(composition);
+    });
+    return result;
   }
 
   private cleanMemoryText(value: unknown, max: number, allowEmpty = false): string {
@@ -2237,7 +2300,7 @@ export class PondService {
       status: "received",
     };
     state.letters.push(letter);
-    if (state.letters.length > MAX_LETTERS) state.letters.splice(0, state.letters.length - MAX_LETTERS);
+    trimLetters(state);
     if (this.store.getSettings().wake.enabled) {
       const existingLetterIds = new Set(state.letters.map((item) => item.id));
       state.pendingWakeLetterIds = state.pendingWakeLetterIds
@@ -2913,6 +2976,20 @@ export class PondService {
     };
   }
 
+  private checkReviewedRecipients(recipients: Recipient[], expected: unknown): void {
+    if (expected !== undefined && (!Array.isArray(expected) ||
+      expected.length !== recipients.length ||
+      expected.some((code, index) => code !== recipients[index].code))) {
+      throw new Error("收信人名单已变化，请重新核对后再寄");
+    }
+  }
+
+  private checkReviewedBody(draft: Draft, expected: unknown): void {
+    if (expected !== undefined && draft.body !== expected) {
+      throw new Error("草稿已在别处修改，请核对最新正文后再操作");
+    }
+  }
+
   private resolveDraftRecipients(
     state: State,
     draft: Draft,
@@ -2999,6 +3076,7 @@ export class PondService {
       pondId?: string;
       pondName?: string;
       members?: PondMember[];
+      privateComposition?: boolean;
     },
     actor: "owner" | "fish",
     skipped: string[] = [],
@@ -3007,6 +3085,7 @@ export class PondService {
     const subject = "";
     const body = validateBody(options.body, MAX_BODY);
     const protocolLetterId = randomId("l_");
+    const deliveries: LetterRecord[] = [];
     const result: SendResult = { sent: 0, failed: 0, errors: [], letterIds: [] };
     let members = options.members;
     if (options.pondId || options.members) {
@@ -3030,7 +3109,7 @@ export class PondService {
           pondName: options.pondName,
           members,
         });
-        state.letters.push({
+        deliveries.push({
           id: recordId,
           direction: "out",
           fromEmail: lower(this.store.getSettings().email),
@@ -3058,7 +3137,7 @@ export class PondService {
         const message = errorMessage(error);
         result.failed++;
         result.errors.push(`${recipient.name}：${message}`);
-        state.letters.push({
+        deliveries.push({
           id: recordId,
           direction: "out",
           fromEmail: lower(this.store.getSettings().email),
@@ -3079,7 +3158,12 @@ export class PondService {
         });
       }
     }
-    if (state.letters.length > MAX_LETTERS) state.letters.splice(0, state.letters.length - MAX_LETTERS);
+    // A fully failed private draft returns to the owner. Keep it out of
+    // the shared outbox and don't evict older letters for failed copies.
+    if (!options.privateComposition || result.sent > 0) {
+      state.letters.push(...deliveries);
+      trimLetters(state);
+    }
     for (const name of skipped) result.errors.push(`未投递（还不是鱼友）：${name}`);
     this.audit(
       state,
@@ -3098,9 +3182,13 @@ export class PondService {
     body: string;
     replyTo?: string;
     confirmPrivate?: boolean;
+    compositionId?: string;
+    compositionRevision?: number;
+    expectedRecipientCodes?: unknown;
   }): Promise<SendResult> {
     if (!this.configured) throw new Error("请先完成鱼邮箱设置");
     this.assertPrivacyConfirmed(input.body, input.confirmPrivate);
+    let composition: Composition | undefined;
     let draftId = "";
     let resolved!: ReturnType<PondService["resolveRecipients"]>;
     let senderEmail = "";
@@ -3108,6 +3196,15 @@ export class PondService {
       const settings = this.store.getSettings();
       if (!isQqMailbox(settings.email) || !settings.authCode) throw new Error("请先完成鱼邮箱设置");
       resolved = this.resolveRecipients(state, input.toType, input.toId, input.replyTo);
+      this.checkReviewedRecipients(resolved.recipients, input.expectedRecipientCodes);
+      // Move the saved copy into the existing durable sending workflow before SMTP.
+      // A second window must not be able to send the same revision again.
+      if (input.compositionId !== undefined || input.compositionRevision !== undefined) {
+        const index = state.compositions.findIndex((item) =>
+          item.id === input.compositionId && item.revision === input.compositionRevision);
+        if (index < 0) throw new Error("这份草稿已改动、删除或寄出，请先核对");
+        [composition] = state.compositions.splice(index, 1);
+      }
       senderEmail = lower(settings.email);
       const draft = this.sendingDraftFromResolved(
         input,
@@ -3126,6 +3223,13 @@ export class PondService {
       const draft = state.drafts.find((item) => item.id === draftId);
       if (!draft || draft.status !== "sending") throw new Error("寄出状态已被其他操作改变");
       const resetPending = (reason: string) => {
+        if (composition) {
+          state.compositions.unshift(composition);
+          state.drafts = state.drafts.filter((item) => item.id !== draftId);
+          this.audit(state, "owner", "取消直接寄出", draftId, reason);
+          failure = reason;
+          return;
+        }
         draft.status = "pending";
         draft.sendingAt = undefined;
         draft.recipients = undefined;
@@ -3157,6 +3261,7 @@ export class PondService {
         {
           subject: "",
           body: input.body,
+          privateComposition: !!composition,
           replyTo: input.replyTo,
           pondId: resolved.pondId,
           pondName: resolved.pondName,
@@ -3165,6 +3270,7 @@ export class PondService {
         "owner",
         resolved.skipped,
       );
+      if (result.sent === 0 && composition) state.compositions.unshift(composition);
       state.drafts = state.drafts.filter((item) => item.id !== draftId);
     });
     if (failure) throw new Error(failure);
@@ -3934,11 +4040,12 @@ export class PondService {
     return outcome;
   }
 
-  async updateDraft(id: string, patch: { subject?: string; body?: string }): Promise<Draft> {
+  async updateDraft(id: string, patch: { subject?: string; body?: string; expectedBody?: unknown }): Promise<Draft> {
     let updated: Draft | undefined;
     await this.store.mutateState((state) => {
       const draft = state.drafts.find((item) => item.id === id);
       if (!draft || draft.status !== "pending") throw new Error("草稿不存在或已处理");
+      this.checkReviewedBody(draft, patch.expectedBody);
       if (patch.subject !== undefined) draft.subject = "";
       if (patch.body !== undefined) {
         draft.body = validateBody(patch.body, MAX_BODY);
@@ -3955,7 +4062,7 @@ export class PondService {
     id: string,
     note?: string,
     actor: "owner" | "fish" = "owner",
-    options: { confirmPrivate?: boolean } = {},
+    options: { confirmPrivate?: boolean; expectedBody?: unknown; expectedRecipientCodes?: unknown } = {},
   ): Promise<SendResult> {
     if (!this.configured) throw new Error("请先完成鱼邮箱设置");
     let draft!: Draft;
@@ -3964,14 +4071,12 @@ export class PondService {
     await this.store.mutateState((state) => {
       const target = state.drafts.find((item) => item.id === id);
       if (!target || target.status !== "pending") throw new Error("草稿不存在或已处理");
+      this.checkReviewedBody(target, options.expectedBody);
+      resolved = this.resolveDraftRecipients(state, target);
+      this.checkReviewedRecipients(resolved.recipients, options.expectedRecipientCodes);
       const privacy = this.assertPrivacyConfirmed(target.body, options.confirmPrivate);
       target.privacy = { ...privacy, checkedAt: isoNow() };
       draft = structuredClone(target);
-      resolved = draft.toType === "pond"
-        ? this.resolveRecipients(state, "pond", draft.toId, draft.replyTo)
-        : draft.members && draft.members.length
-          ? this.resolveRecipients(state, "members", undefined, draft.replyTo)
-          : this.resolveRecipients(state, "friend", draft.toId, draft.replyTo);
       target.status = "sending";
       target.sendingAt = isoNow();
       this.cancelReplyFollowupsForDraft(state, target.id, "草稿已由主人确认寄出");
@@ -3997,11 +4102,7 @@ export class PondService {
       }
       let current: ReturnType<PondService["resolveRecipients"]> | undefined;
       try {
-        current = draft.toType === "pond"
-          ? this.resolveRecipients(next, "pond", draft.toId, draft.replyTo)
-          : draft.members && draft.members.length
-            ? this.resolveRecipients(next, "members", undefined, draft.replyTo)
-            : this.resolveRecipients(next, "friend", draft.toId, draft.replyTo);
+        current = this.resolveDraftRecipients(next, draft);
       } catch {
         current = undefined;
       }
@@ -4058,10 +4159,11 @@ export class PondService {
     return result;
   }
 
-  async rejectDraft(id: string, note?: string, actor: "owner" | "fish" = "owner"): Promise<void> {
+  async rejectDraft(id: string, note?: string, actor: "owner" | "fish" = "owner", expectedBody?: unknown): Promise<void> {
     await this.store.mutateState((state) => {
       const draft = state.drafts.find((item) => item.id === id);
       if (!draft || draft.status !== "pending") throw new Error("草稿不存在或已处理");
+      this.checkReviewedBody(draft, expectedBody);
       draft.status = "rejected";
       draft.decidedAt = isoNow();
       draft.decisionNote = (note ?? "").slice(0, 200);
@@ -4112,12 +4214,78 @@ export class PondService {
     throw new Error("待确认事项不存在或已处理");
   }
 
+  /** Search the owner's local mailbox without exposing full letters or changing their read status. */
+  searchLetters(query: unknown): { id: string; preview: string }[] {
+    if (typeof query !== "string" || !query.trim() || query.length > 80) {
+      throw new Error("搜索词需要 1 到 80 个字符");
+    }
+    const value = query.trim().replace(/\s+/g, " ").toLowerCase();
+    const { letters, friends } = this.store.getState();
+    const contacts = new Map(friends.map((friend) => [friend.code, friend]));
+    const matches: { id: string; preview: string }[] = [];
+    for (const letter of letters) {
+      const incoming = letter.direction === "in";
+      const code = incoming ? letter.fromCode : letter.toCode;
+      const peer = code ? contacts.get(code) : undefined;
+      const fields = [code, peer?.remark, peer?.name, incoming ? letter.fromName : letter.toName, letter.pondName];
+      const body = letter.body.replace(/\s+/g, " ");
+      const index = body.toLowerCase().indexOf(value);
+      if (index < 0 && !fields.some((field) => field?.toLowerCase().includes(value))) continue;
+      const start = Math.max(0, index - 20);
+      const end = start + 116;
+      const preview = (start ? "…" : "") + body.slice(start, end).toWellFormed() + (body.length > end ? "…" : "");
+      matches.push({ id: letter.id, preview });
+    }
+    return matches;
+  }
+
+  async markLetters(ids: unknown, action: unknown) {
+    if (!Array.isArray(ids) || !ids.length || ids.length > MAX_LETTERS ||
+        ids.some((id) => typeof id !== "string" || !id || id.length > 80)) {
+      throw new Error("请选择有效的信件");
+    }
+    if (action !== "read" && action !== "unread" && action !== "star" && action !== "unstar") {
+      throw new Error("未知的信件操作");
+    }
+    const wanted = new Set<string>(ids);
+    const { result } = await this.store.mutateState((state) => {
+      const selected = state.letters.filter((letter) => wanted.has(letter.id));
+      if (selected.length !== wanted.size || new Set(selected.map((letter) => letter.id)).size !== wanted.size) {
+        throw new Error("所选信件已变更，请刷新后重试");
+      }
+      const changedIds: string[] = [];
+      const at = isoNow();
+      for (const letter of selected) {
+        if (action === "star" || action === "unstar") {
+          if (Boolean(letter.starred) === (action === "star")) continue;
+          if (action === "star") letter.starred = true;
+          else delete letter.starred;
+          changedIds.push(letter.id);
+          continue;
+        }
+        if (letter.direction !== "in") throw new Error("只有来信可以标记已读或未读");
+        if (Boolean(letter.readAt) === (action === "read")) continue;
+        if (action === "read") letter.readAt = at;
+        else delete letter.readAt;
+        changedIds.push(letter.id);
+      }
+      if (action === "star" && state.letters.filter((letter) => letter.starred).length > MAX_STARRED) {
+        throw new Error(`最多保留 ${MAX_STARRED} 封星标信件，请先取消部分星标`);
+      }
+      return { at, changedIds };
+    });
+    return result;
+  }
+
   async readLetter(id: string, options: { markRead?: boolean } = {}): Promise<LetterRecord> {
+    const current = this.store.getState().letters.find((letter) => letter.id === id);
+    if (!current) throw new Error("信件不存在");
+    if (options.markRead === false || current.direction !== "in" || current.readAt) return current;
     let found: LetterRecord | undefined;
     await this.store.mutateState((state) => {
       const letter = state.letters.find((item) => item.id === id);
       if (!letter) throw new Error("信件不存在");
-      if (options.markRead !== false && letter.direction === "in" && !letter.readAt) {
+      if (letter.direction === "in" && !letter.readAt) {
         letter.readAt = isoNow();
       }
       found = structuredClone(letter);

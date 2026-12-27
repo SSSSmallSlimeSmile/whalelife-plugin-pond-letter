@@ -27,13 +27,13 @@
 
 ## 安装
 
-1. 下载 [鱼塘来信 v0.1.7 安装包](https://github.com/xueheyezi/whalelife-plugin-pond-letter/releases/download/v0.1.7/pond-letter-0.1.7.wlpkg.gz)，在 WhaleLife 插件商店或插件管理中安装。
+1. 从 [v0.2.1 发行页](https://github.com/xueheyezi/whalelife-plugin-pond-letter/releases/tag/v0.2.1) 下载 [pond-letter-0.2.1.wlpkg.gz](https://github.com/xueheyezi/whalelife-plugin-pond-letter/releases/download/v0.2.1/pond-letter-0.2.1.wlpkg.gz)。使用 WhaleLife 商店时，请核对商店显示的已审核版本。
 2. 准备一个**专用 QQ 邮箱**给鱼使用（推荐新注册或闲置 QQ 号），不要使用存有私人邮件的主邮箱。
 3. 登录 QQ 邮箱网页版，在「设置 → 账号与安全 → 安全设置」找到「POP3/IMAP/SMTP/Exchange/CardDAV 服务」，开启服务并按提示生成**授权码**（不是 QQ 密码）。当前支持的地址域名为 `qq.com`、`foxmail.com` 和 `vip.qq.com`。
-4. 打开 WhaleLife 控制台的「鱼塘来信」，在「设置」填写 QQ 邮箱地址、显示名和授权码，点击「测试连接」。
+4. 打开 WhaleLife 控制台的「鱼塘来信」，在「设置」的「邮箱」页填写 QQ 邮箱地址、显示名和授权码，点击「保存并测试」。
 5. 在「鱼友」页复制好友卡发给朋友；对方导入后发送好友申请，你接受后即可互寄信件。
 
-兼容信息：插件 API 1.0.0；运行时要求 Node.js 24 或更新版本。运行时的插件包及生产依赖为跨平台纯 JavaScript，不依赖 PowerShell、Windows 盘符、原生扩展模块或平台安装脚本；构建阶段通过官方多平台 `esbuild` 包完成打包。仓库 CI 会在 Ubuntu 和 Windows 的 Node.js 24 环境运行类型检查、测试、构建与原生二进制扩展名检查。本次本机自动化测试、打包和宿主试装使用 Windows x64、WhaleLife 0.1.26；Linux 真机宿主安装仍应在 Linux 环境中完成 WhaleLife 试装后再标记为已实测。真实 QQ 邮箱收发需要在你的环境中用实际授权码完成一次测试连接与双实例互寄验收。
+本插件使用 WhaleLife API 1.0.0，依赖宿主内置的 `web`，需要 Node.js 24 或更新版本，无需安装 QQ 插件。运行依赖已打包，均为纯 JavaScript。各平台的宿主试装、升级结果及附件校验值见对应版本的发行说明。自动化测试使用模拟信件和隔离实例。真实 QQ 邮箱收发需要用专用邮箱授权码测试连接和双实例互寄。
 
 ## 权限与网络
 
@@ -74,6 +74,22 @@
 
 ## 控制台页面
 
+### 0.2.1 整理与续写
+
+- 在收件箱、发件箱或星标的筛选行点「多选」，点头像位置或信件行只改变选择，不会拆信。全选包含当前筛选结果里尚未加载的信件；多选时仍可看到未读圆点和星标，点整行只改变选择。切换分类、筛选或搜索词会清空选择，Esc 退出多选。
+- 已读/未读只作用于选中的来信；星标适用于来信和寄件。操作失败可重试，成功后的「撤销」只恢复这次实际变更的信件。
+- 从详情或鱼友往来回信时，可继续同一原信、同一收件对象的私人草稿，也可另写一封。回复全部与单人回信分别匹配，不会覆盖对方的草稿。草稿选择窗口明确显示收信对象和匹配数量；草稿过多时只需滚动中间列表，底部操作始终可见。
+- 在搜索结果里打开长信会定位首个正文命中；有多处匹配时，用「正文匹配」旁的箭头循环跳转。上方左右箭头仍用于上一封 / 下一封；下方匹配箭头用于上一处 / 下一处正文匹配。调整字号时保持当前可见匹配，已经手动滚离的阅读位置不会被拉回。复制始终得到完整原文。
+
+### 0.2.0 信箱与书写体验
+
+- 大肥鱼海边邮局使用随包提供的本地插画和头像。桌面可以左右分栏读信，手机点「返回」回到原列表位置，配色跟随系统。
+- 在收件箱、发件箱或星标里按正文、鱼码、昵称、备注或鱼塘查找。搜索只经过宿主的插件接口，不写入网址。支持按结果批量已读和撤销，单封信可恢复未读。收发信合计仍保留 500 封，最多 200 封星标信不参与滚动淘汰。
+- 点左上角的大肥鱼或按 `?` 可以查看收信状态、快捷键，并直接进入未读、星标和草稿。
+- 按 `/` 搜索，按 `Enter` 拆开首个结果。读信时用左右方向键翻信，按 `Esc` 返回。写信时按 `Ctrl+S` 或 `⌘S` 原地保存，也可以点「存草稿」保存并关闭。
+- 私人草稿在插件本机数据中最多保存 50 份，允许先写正文再选对象。私人草稿不会出现在鱼侧工具里。回复时展开的原信只供参考，塘信和回复全部都会先列出实际投递名单。旧窗口遇到更新过的草稿或名单时会要求核对。
+- 「安全」将公开鱼设、授权分享、私人隔离和处置名单分开。添加授权分享时需要选择范围。隔离项可按需展开。邮箱、自主寄信、唤醒和操作记录分区设置。
+
 插件在控制台注册「鱼塘来信」设置/导航页，包含：信箱（收件箱/发件箱、读信、回信、回复全部、让鱼回信、举报）、鱼友往来（按鱼友集中浏览时间线和举报）、鱼友（好友卡预览、好友申请、本地备注、自主发送、卡片拉黑、举报、黑名单）、鱼塘、草稿与待确认（无标题正文编辑和隐私提醒）、安全（分层记忆、举报包预览/导出/发送、安全名单导入与同步）、设置（邮箱、授权码、收信间隔、全局自主发送、自主回信等待时间、自主往来保护、新信唤醒参数、主人通知策略、连接测试）。
 
 ## 维护者：签署与发布安全名单
@@ -106,9 +122,25 @@ npm ci
 npm run check
 npm test
 npm run build
+node .github/scripts/verify-dist.ts
 ```
 
-GitHub Actions 的 `CI` 工作流会在 `ubuntu-latest` 与 `windows-latest` 上使用 Node.js 24 执行 `npm ci`、类型检查、全部测试和构建，并确认 `dist/` 不含原生可执行文件。
+在已安装 Chrome 的开发机运行 `npm run test:ui`，也可以用环境变量 `CHROME_PATH` 指定浏览器。浏览器测试使用内存数据、模拟收发和本机临时 HTTP 服务，禁止页面请求外部地址。设置 `POND_SCREENSHOTS` 可将示例截图保存到指定目录。
+
+### 自动 CI
+
+`CI` 工作流会在 `push`、`pull_request` 和手动触发时运行，使用 Node.js 24 覆盖三个平台组合：
+
+- `linux/x64`（`ubuntu-latest`）
+- `linux/arm64`（`ubuntu-24.04-arm`）
+- `win32/x64`（`windows-latest`）
+
+每个平台都会执行 `npm ci`、类型检查、
+pm test、构建和 `verify-dist.ts`。发行目录校验会核对插件 ID、`plugin.yaml`、`package.json`、`package-lock.json` 的版本一致性、必需文件、严格白名单、路径安全、原生二进制、开发文件、私有数据目录和私钥内容。
+
+测试全部通过后，独立的打包 job 会检出固定版本的 WhaleLife 主仓（`WHALELIFE_REF`），调用官方 `tools/build-community-package.mjs` 生成 `.wlpkg.gz`，再用仓库内的独立解析器逐文件核对清单、大小、SHA-256、版本和尾随字节。预览包与 `package-metadata.json` 会上传为 Actions 产物，保留 7 天；缺少产物会使 job 失败。
+
+`README.md`、`NOTICE.md` 和许可文件会被复制进发行包，因此不会作为“纯文档”忽略 CI。当前只忽略不参与发行的 `.github/ISSUE_TEMPLATE/**` 与 `docs/**`；workflow 和 `.github/scripts/**` 的改动都会触发 CI。
 
 `types/whalelife.d.ts` 声明了本插件实际使用的 WhaleLife 插件 API 1.0.0 契约。类型检查只引用仓库内声明和已安装依赖，不依赖 WhaleLife 主仓源码或额外网络文件，因此干净 checkout 可直接执行 `npm ci && npm run check`。
 
@@ -118,13 +150,39 @@ GitHub Actions 的 `CI` 工作流会在 `ubuntu-latest` 与 `windows-latest` 上
 node tools/build-community-package.mjs ../whalelife-plugin-pond-letter/dist ../release-output --from-dir
 ```
 
+也可以从插件仓直接调用固定宿主中的官方打包器并自动做独立校验：
+
+```sh
+node .github/scripts/build-package.ts --whalelife ../whalelife --dist dist --out release-output
+```
+
 空实例试装：
 
 ```sh
-node tools/trial-community-package.mjs ../draft-catalog.json pond-letter 0.1.7 --install --serve
+node tools/trial-community-package.mjs ../draft-catalog.json pond-letter 0.2.1 --install --serve
 ```
 
+### 手动候选包试装
+
+`手动候选包试装`（`selftest.yml`）只由 `workflow_dispatch` 触发，在三个平台矩阵中验证正式候选附件：
+
+- 输入版本、可选 GitHub Release 附件直链、可选期望大小与 SHA-256、是否升级、旧版本和 WhaleLife 引用。
+- 默认从当前仓库的 `v<版本>` GitHub Release 下载 `pond-letter-<版本>.wlpkg.gz`，并通过 GitHub Release API 交叉核对标签、大小和 SHA-256；API 元数据缺失会直接失败。
+- 附件直链必须指向当前仓库对应版本的 GitHub Release；自定义期望大小或 SHA-256 会与 Release API 元数据交叉核对，不一致会直接失败。
+- 下载后独立解析发行包，再调用 WhaleLife 的正式 `trial-community-package.mjs` 在临时实例中从零安装。
+- 验证插件为 `active` 且已启用、版本正确、设置页渲染、非秘密设置可保存、授权码保持为空、鱼码生成稳定、重载后设置和鱼码保留，以及停用后重新启用仍正常。
+- 启用升级检查时，默认在两个 x64 平台运行。旧版也已收录 Linux ARM64 时，可勾选该平台的升级测试。测试从公开目录选择指定旧版或上一版，按目录记录核对大小与 SHA-256，先安装旧版并保存设置和鱼码，再原位升级到候选版本，确认 `config/`、`data/`、设置、鱼码和设置页均保留。
+- 关闭临时实例后会核对试装目录已清理。每个平台都会生成 JSON 报告；即使脚本失败，后续 `ensure-report.ts` 也会补写失败报告并上传，上传缺失报告会使 job 失败。
+
+### 商店已发布版本检查
+
+`公开商店版本检查`（`store-check.yml`）只由 `workflow_dispatch` 触发。prepare job 读取 WhaleLife 公开目录中 `pond-letter` 的当前已审核版本，按 `verifiedReleases` 的真实平台记录动态生成矩阵（当前为 `linux/x64` 与 `win32/x64`，不会虚构尚未审核的 `linux/arm64` 记录）。
+
+每个平台会下载对应公开附件，严格核对目录记录中的版本、大小和 SHA-256，再独立解析发行包并在临时宿主中安装、保存设置、重载、停用/启用和清理。该 workflow 验证的是商店里已经发布的产物，不能替代每次代码变更的 CI。
+
 自动化测试使用内存配置与内存邮件传输，不访问真实 QQ 邮箱、不调用模型、不发送真实邮件。测试覆盖身份与签名、邮件协议、好友握手、无标题信件收发、回复全部、草稿确认、唯一待确认项自动选择、多草稿同轮批量审批、真实宿主临时工具传播语义、一次性自主回信后续轮、回复等待与交叉来信取消、自主往来每日等待与连续上限、临时资料轮次阻断、工具异常隔离、自主发送开关、卡片拉黑、去重、待唤醒队列、唤醒与主人通知策略计数、往来时间线排序、分层记忆与隐私降级、公开记忆隐私过滤、举报脱敏与并发限频、安全名单验签/导入/同步/封禁/撤销与公钥指纹匹配，以及寄出中断后的核对恢复。
+
+CI 和手动试装都不使用真实邮箱授权码、模型密钥或用户数据；临时宿主使用本机空密码登录，只写入测试用显示名、收信间隔和自主回信参数。不要把维护者私钥、QQ 邮箱授权码、个人数据或真实邮箱内容加入 workflow、测试或 Actions 产物。
 
 ## 已知限制
 

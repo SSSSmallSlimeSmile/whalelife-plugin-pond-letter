@@ -127,6 +127,8 @@ export type LetterStatus = "received" | "sent" | "failed";
 
 export interface LetterRecord {
   id: string;
+  /** Owner's local bookmark. Never included in the signed mail or fish tools. */
+  starred?: boolean;
   direction: "in" | "out";
   fromEmail: string;
   fromName: string;
@@ -148,6 +150,17 @@ export interface LetterRecord {
   senderPublicKey?: string;
   status: LetterStatus;
   error?: string;
+}
+
+/** A private work in progress, never part of the approval queue. */
+export interface Composition {
+  id: string;
+  revision: number;
+  updatedAt: string;
+  toType: "friend" | "pond" | "members";
+  toId?: string;
+  replyTo?: string;
+  body: string;
 }
 
 export type DraftStatus = "pending" | "sending" | "sent" | "rejected";
@@ -301,6 +314,7 @@ export interface State {
   friends: Friend[];
   ponds: Pond[];
   letters: LetterRecord[];
+  compositions: Composition[];
   drafts: Draft[];
   friendRequests: PublicFriendRequest[];
   blocked: string[];
@@ -340,6 +354,7 @@ export interface Identity {
 
 export interface LetterSummary {
   id: string;
+  starred?: boolean;
   direction: "in" | "out";
   fromName: string;
   fromCode: string;
@@ -441,6 +456,8 @@ export interface PublicState {
 }
 
 export interface OwnerState extends PublicState {
+  compositions: Composition[];
+  draftReviews: { id: string; recipients: PondMember[]; skipped: string[]; error?: string }[];
   ownerMemory: MemoryState;
   reportRecipient: string;
 }
@@ -451,6 +468,7 @@ export function emptyState(): State {
     friends: [],
     ponds: [],
     letters: [],
+    compositions: [],
     drafts: [],
     friendRequests: [],
     blocked: [],

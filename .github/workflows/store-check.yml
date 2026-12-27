@@ -1,0 +1,131 @@
+# Copyright (c) 2026 Pond Letter contributors.
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+
+name: 公开商店版本检查
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: store-check-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  WHALELIFE_REF: v0.1.40
+
+jobs:
+  prepare:
+    name: 读取公开商店目录
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: 检出插件仓
+        uses: actions/checkout@v4
+
+      - name: 准备 Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: 生成本次平台矩阵
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          node .github/scripts/store-matrix.ts
+          --output store-plan.json
+
+      - name: 上传商店试装计划
+        uses: actions/upload-artifact@v4
+        with:
+          name: store-plan-${{ github.run_id }}
+          path: store-plan.json
+          if-no-files-found: error
+          retention-days: 14
+
+  trial:
+    name: 试装已发布版本（${{ matrix.name }}）
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: 检出插件仓
+        uses: actions/checkout@v4
+
+      - name: 检出固定版本的 WhaleLife 主仓
+        uses: actions/checkout@v4
+        with:
+          repository: iinukami/whalelife
+          ref: ${{ env.WHALELIFE_REF }}
+          path: whalelife
+          fetch-depth: 1
+
+      - name: 准备 Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: whalelife/package-lock.json
+
+      - name: 下载商店试装计划
+        uses: actions/download-artifact@v4
+        with:
+          name: store-plan-${{ github.run_id }}
+          path: store-plan
+
+      - name: 安装宿主试装依赖
+        working-directory: whalelife
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
+      - name: 下载、核对并试装商店已发布包
+        id: run
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPORT_PATH: reports/store-${{ matrix.name }}.json
+        run: |
+          set -euo pipefail
+          node .github/scripts/store-trial.ts \
+            --plan store-plan/store-plan.json \
+            --platform "${{ matrix.platform }}" \
+            --arch "${{ matrix.arch }}" \
+            --whalelife whalelife \
+            --host-ref "$WHALELIFE_REF" \
+            --report "$REPORT_PATH"
+
+      - name: 确保生成机器可读报告
+        if: always()
+        shell: bash
+        env:
+          REPORT_PATH: reports/store-${{ matrix.name }}.json
+          RUN_OUTCOME: ${{ steps.run.outcome }}
+          STORE_VERSION: ${{ needs.prepare.outputs.version }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          node .github/scripts/ensure-report.ts \
+            --report "$REPORT_PATH" \
+            --outcome "$RUN_OUTCOME" \
+            --kind store-check \
+            --version "$STORE_VERSION" \
+            --platform "$MATRIX_PLATFORM" \
+            --arch "$MATRIX_ARCH"
+
+      - name: 上传商店试装报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: store-check-report-${{ matrix.name }}-${{ github.run_id }}
+          path: reports/store-${{ matrix.name }}.json
+          if-no-files-found: error
+          retention-days: 14

@@ -1,6 +1,6 @@
 {
   "name": "whalelife-plugin-pond-letter",
-  "version": "0.1.7",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "license": "AGPL-3.0-only",
@@ -10,6 +10,7 @@
   "scripts": {
     "check": "tsc --noEmit",
     "test": "node --test --test-concurrency=1 tests/*.test.ts",
+    "test:ui": "node --test --test-concurrency=1 tests/*.browser.mjs",
     "build": "node scripts/build.mjs"
   },
   "dependencies": {
@@ -20,6 +21,7 @@
   "devDependencies": {
     "@types/node": "24.10.1",
     "esbuild": "0.25.12",
+    "playwright-core": "1.66.1",
     "typescript": "5.9.3"
   }
 }

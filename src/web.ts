@@ -7,6 +7,7 @@ import { readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Context } from "whalelife";
 import type { PondService } from "./service.ts";
+import { WEB_ASSETS } from "./web-assets.ts";
 
 const BASE = "/plugins/pond-letter/";
 const MAX_JSON_BYTES = 600 * 1024;
@@ -47,11 +48,11 @@ function errorText(error: unknown): string {
   return "操作失败";
 }
 
-async function loadAsset(name: string): Promise<string> {
+async function loadAsset(name: string): Promise<Buffer> {
   const candidates = [new URL(`./web/${name}`, import.meta.url), new URL(`../web/${name}`, import.meta.url)];
   for (const url of candidates) {
     try {
-      return await readFile(url, "utf8");
+      return await readFile(url);
     } catch {
       // try next location (source tree vs bundled dist)
     }
@@ -65,37 +66,24 @@ function queryParam(req: IncomingMessage, name: string): string {
 }
 
 export async function registerWeb(ctx: Context, service: PondService): Promise<void> {
-  const html = await loadAsset("index.html");
-  const script = await loadAsset("app.js");
-  const style = await loadAsset("style.css");
-
-  const pageHandler = (_req: IncomingMessage, res: ServerResponse) => {
-    res.statusCode = 200;
-    res.setHeader("Content-Type", "text/html; charset=utf-8");
-    res.setHeader("Cache-Control", "no-store");
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader(
-      "Content-Security-Policy",
-      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'",
-    );
-    res.end(html);
-  };
-
-  ctx.web.page(BASE + "inbox", pageHandler, { title: "鱼塘来信", settings: true, navigation: true });
-  ctx.web.page(BASE + "app.js", (_req, res) => {
-    res.statusCode = 200;
-    res.setHeader("Content-Type", "text/javascript; charset=utf-8");
-    res.setHeader("Cache-Control", "no-store");
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    res.end(script);
-  });
-  ctx.web.page(BASE + "style.css", (_req, res) => {
-    res.statusCode = 200;
-    res.setHeader("Content-Type", "text/css; charset=utf-8");
-    res.setHeader("Cache-Control", "no-store");
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    res.end(style);
-  });
+  for (const [file, mime] of Object.entries(WEB_ASSETS)) {
+    const content = await loadAsset(file);
+    const index = file === "index.html";
+    const entry = index ? { title: "鱼塘来信", settings: true, navigation: true } : undefined;
+    ctx.web.page(BASE + (index ? "inbox" : file), (_req, res) => {
+      res.statusCode = 200;
+      res.setHeader("Content-Type", mime);
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      if (index) {
+        res.setHeader(
+          "Content-Security-Policy",
+          "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'",
+        );
+      }
+      res.end(content);
+    }, entry);
+  }
 
   const api = (path: string, handler: (req: IncomingMessage, res: ServerResponse) => Promise<void>) => {
     ctx.web.api(BASE + "api/" + path, async (req, res) => {
@@ -325,10 +313,25 @@ export async function registerWeb(ctx: Context, service: PondService): Promise<v
     sendJson(res, 200, { ok: true, state: await service.deletePond(String(body.id ?? "")) });
   });
 
+  api("composition", async (req, res) => {
+    const composition = await service.editComposition(await readJson(req));
+    sendJson(res, 200, { ok: true, composition });
+  });
+
+  api("letters-search", async (req, res) => {
+    const { query } = await readJson(req);
+    sendJson(res, 200, { ok: true, matches: service.searchLetters(query) });
+  });
+
+  api("letters-mark", async (req, res) => {
+    const { ids, action } = await readJson(req);
+    sendJson(res, 200, { ok: true, ...await service.markLetters(ids, action) });
+  });
+
   get("letter", async (req, res) => {
     const id = queryParam(req, "id");
     if (!id) throw new Error("缺少信件编号");
-    const letter = await service.readLetter(id, { markRead: true });
+    const letter = await service.readLetter(id, { markRead: queryParam(req, "markRead") !== "0" });
     sendJson(res, 200, { ok: true, letter });
   });
 
@@ -341,9 +344,16 @@ export async function registerWeb(ctx: Context, service: PondService): Promise<v
 
   api("letters-send", async (req, res) => {
     const body = await readJson(req);
+    if ((body.compositionId !== undefined || body.compositionRevision !== undefined) &&
+      (typeof body.compositionId !== "string" || !Number.isSafeInteger(body.compositionRevision))) {
+      throw new Error("私人草稿编号或版本无效");
+    }
     const toType = body.toType === "pond" ? "pond" : body.toType === "members" ? "members" : "friend";
     const result = await service.sendOwnerLetter({
       toType,
+      expectedRecipientCodes: body.expectedRecipientCodes,
+      compositionId: body.compositionId as string | undefined,
+      compositionRevision: body.compositionRevision as number | undefined,
       toId: typeof body.toId === "string" && body.toId ? body.toId : undefined,
       subject: String(body.subject ?? ""),
       body: String(body.body ?? ""),
@@ -364,6 +374,7 @@ export async function registerWeb(ctx: Context, service: PondService): Promise<v
     const id = String(body.id ?? "");
     if (!id) throw new Error("缺少草稿编号");
     await service.updateDraft(id, {
+      expectedBody: body.expectedBody,
       body: typeof body.body === "string" ? body.body : undefined,
     });
     sendJson(res, 200, { ok: true, state: await service.ownerState() });
@@ -377,10 +388,12 @@ export async function registerWeb(ctx: Context, service: PondService): Promise<v
     let result = null;
     if (body.action === "approve") {
       result = await service.approveDraft(id, note, "owner", {
+        expectedBody: body.expectedBody,
+        expectedRecipientCodes: body.expectedRecipientCodes,
         confirmPrivate: body.confirmPrivate === true,
       });
     }
-    else if (body.action === "reject") await service.rejectDraft(id, note, "owner");
+    else if (body.action === "reject") await service.rejectDraft(id, note, "owner", body.expectedBody);
     else throw new Error("未知的草稿操作");
     sendJson(res, 200, { ok: true, result, state: await service.ownerState() });
   });

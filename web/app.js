@@ -9,19 +9,30 @@ const $ = (id) => document.getElementById(id);
 
 let state = null;
 let currentTab = "mail";
-let mailView = "inbox";
+let ui;
+let mailbox;
 let selectedLetterId = null;
-let composeContext = null;
+let selectedLetter = null;
+let letterRequest = 0;
+let letterOrder = [];
+let listPosition = 0;
+let readerScale = 0;
+let readerContent = null;
+let bodyHits = [];
+let hitIndex = 0;
+let stateGeneration = 0;
+let composer;
 let friendCardPreview = null;
+let previewedCard = "";
+const unsavedRemarks = new Map();
 let editingPondId = null;
-let editingDraftId = null;
+let reviews;
 let selectedConversationCode = null;
 let activeConversation = null;
 let conversationSearch = "";
 let conversationRequestId = 0;
 let conversationLoadingCode = null;
 let renderedConversationSignature = "";
-const busyDrafts = new Set();
 let settingsDirty = false;
 let pondFormDirty = false;
 let toastTimer = null;
@@ -273,13 +284,23 @@ function dayKey(iso) {
   return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
 }
 
-function toast(message, kind = "info") {
+function toast(message, kind = "info", action = null) {
   const node = $("toast");
-  node.textContent = message;
-  node.className = `toast${kind === "error" ? " error" : kind === "ok" ? " ok" : ""}`;
-  node.classList.remove("hidden");
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => node.classList.add("hidden"), 3800);
+  const target = document.querySelector("#compose-panel[open]") || $("app");
+  if (node.parentNode !== target) target.appendChild(node);
+  const hide = () => node.classList.add("hidden");
+  node.replaceChildren();
+  if (kind === "ok") node.appendChild(ui.sticker("celebrate"));
+  node.appendChild(el("span", { text: message }));
+  if (action) {
+    node.appendChild(el("button", {
+      type: "button", text: action.label,
+      onClick: () => { hide(); action.run(); },
+    }));
+  }
+  node.className = "toast " + kind;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(hide, action ? 7500 : kind === "error" ? 5600 : 3200);
 }
 
 async function api(path, options = {}) {
@@ -336,21 +357,20 @@ function isEditing() {
 }
 
 async function loadState({ silent = false, forceSettings = false } = {}) {
+  const generation = ++stateGeneration;
   try {
     const data = await api("/state");
-    state = data.state;
-    const signature = JSON.stringify(state);
-    if (forceSettings || signature !== lastRenderedStateSignature) {
-      lastRenderedStateSignature = signature;
-      renderAll({ forceSettings });
+    if (generation !== stateGeneration) return;
+    const signature = JSON.stringify(data.state);
+    if (!forceSettings && signature === lastRenderedStateSignature) {
+      if ($("status-line").classList.contains("error")) renderHeader();
+      return;
     }
-    if (
-      currentTab === "conversations" &&
-      selectedConversationCode &&
-      !conversationLoadingCode &&
-      !isEditing()
-    ) {
-      void loadConversation(selectedConversationCode, { reset: false, scroll: false, silent: true });
+    const changedLetters = selectedConversationCode && JSON.stringify(data.state.letters) !== JSON.stringify(state?.letters);
+    state = data.state;
+    renderAll({ forceSettings, signature });
+    if (changedLetters && currentTab === "conversations" && !conversationLoadingCode && !isEditing()) {
+      void loadConversation(selectedConversationCode, { silent: true });
     }
   } catch (error) {
     if (!silent) toast(error.message, "error");
@@ -361,220 +381,338 @@ async function loadState({ silent = false, forceSettings = false } = {}) {
 function setStatus(text, isError = false) {
   const node = $("status-line");
   node.textContent = text;
+  node.title = text;
   node.classList.toggle("error", isError);
 }
 
-function renderAll({ forceSettings = false } = {}) {
+function renderPanel(forceSettings = false) {
   if (!state) return;
+  switch (currentTab) {
+    case "mail": renderMail(); break;
+    case "conversations": renderConversations(); break;
+    case "friends": renderFriends(); break;
+    case "ponds": renderPonds(); break;
+    case "drafts": composer.renderPrivate(); reviews.render(); break;
+    case "security": renderSecurity(); break;
+    case "settings": renderSettings({ force: forceSettings }); renderAudit(); break;
+  }
+}
+
+function renderAll({ forceSettings = false, signature } = {}) {
+  if (!state) return;
+  stateGeneration++;
+  lastRenderedStateSignature = signature || JSON.stringify(state);
   renderHeader();
   renderOnboarding();
-  renderMail();
-  renderConversations();
-  renderFriends();
-  renderPonds();
-  renderDrafts();
-  renderSecurity();
-  renderSettings({ force: forceSettings });
-  renderAudit();
+  renderPanel(forceSettings);
 }
 
 function renderHeader() {
   $("fish-code").textContent = state.identity?.code || "—";
   const status = state.status || {};
-  if (status.polling) {
-    setStatus("正在收信…");
-  } else if (status.lastPollError) {
-    setStatus(`上次收信出错：${status.lastPollError}`, true);
-  } else if (status.lastPollAt) {
-    setStatus(`上次收信：${fmtTime(status.lastPollAt)}`);
+  const configured = !!state.configured;
+  if (!configured) setStatus("等待设置邮箱");
+  else if (status.polling) setStatus("收信中…");
+  else if (status.lastPollError) setStatus("收信失败 · " + status.lastPollError, true);
+  else if (status.lastPollAt) {
+    const when = status.lastPollAt;
+    setStatus("上次收信 " + (fmtDayLabel(when) === "今天" ? fmtClock(when) : fmtTime(when)));
+  } else setStatus("等待首次收信");
+  $("poll-btn").disabled = !!status.polling || !configured;
+  $("copy-card-btn").disabled = !state.identity?.friendCard;
+  const counts = {
+    mail: state.letters.inbox.filter((item) => !item.readAt).length,
+    friends: state.friendRequests.filter((item) => item.status === "pending" && item.direction === "in").length,
+    drafts: state.drafts.filter((item) => item.status === "pending" || item.status === "sending").length,
+  };
+  for (const [key, total] of Object.entries(counts)) ui.counter($("nav-" + key).querySelector(".counter"), total);
+}
+
+function renderPostcard(unread) {
+  const inbox = state.letters.inbox;
+  const haveMail = inbox.length > 0;
+  const latest = inbox.find((item) => !item.readAt) || inbox[0];
+  const now = new Date();
+  $("postmark-date").textContent = new Intl.DateTimeFormat("zh-CN", {
+    month: "long", day: "numeric", weekday: "long",
+  }).format(now);
+  const show = (title, status, action, label, handler) => {
+    $("home-title").textContent = title;
+    $("home-status").textContent = status;
+    $("home-open").disabled = false;
+    $("home-open").replaceChildren(ui.icon(action), label);
+    $("home-open").onclick = handler;
+  };
+  if (!state.configured) {
+    show("欢迎来到鱼塘邮局", "给我一个专用 QQ 邮箱，以后就由我来收信啦。", "settings", "设置邮箱", openAccount);
+  } else if (unread) {
+    show("主人，有 " + unread + " 封未读来信！", "我把信都收好啦，拆开看看吧。", "open", "拆开新信", () => openLetter(latest.id));
+  } else if (haveMail) {
+    show("信都读完啦，开饭！", "下一封信到达之前，给想念的鱼友写几句吧。", "open", "看最近来信", () => openLetter(latest.id));
+  } else if (!state.friends.length) {
+    show("来认识第一位鱼友吧", "私下交换好友卡，就能在这里收到彼此的信。", "friends", "添加鱼友", () => { switchTab("friends"); selectSection("friends", "add"); });
   } else {
-    setStatus("尚未收信。配置好 QQ 邮箱后会按间隔自动收信。");
+    show("今天的鱼塘静悄悄", "先寄出一封问候，等一封回信。", "feather", "写第一封信", () => openCompose());
   }
-  $("poll-btn").disabled = !!status.polling;
+  const second = $("home-secondary");
+  second.hidden = !state.configured || !haveMail;
+  const resume = !!state.compositions?.length;
+  second.replaceChildren(ui.icon(resume ? "draft" : "feather"), resume ? "继续写信" : "写一封信");
+  second.onclick = () => openCompose(resume ? state.compositions[0] : {});
+  const recent = $("recent-friends");
+  const peers = buildConversationEntries().filter((entry) => entry.latest).slice(0, 3);
+  $("recent").hidden = !peers.length;
+  recent.replaceChildren(...peers.map((entry) => el("button", {
+    type: "button", title: "查看与" + conversationTitle(entry) + "的往来",
+    onClick: () => openConversation(entry.code),
+  }, ui.avatar(entry.code), el("span", { text: conversationTitle(entry) }))));
 }
 
 function renderOnboarding() {
-  $("onboarding-banner").classList.toggle("hidden", !!state.configured);
+  $("onboarding-banner").classList.toggle("hidden", !!state?.configured || currentTab === "settings" || currentTab === "mail");
 }
 
 function switchTab(tab) {
+  if (tab !== currentTab && !$("toast").querySelector("button")) $("toast").classList.add("hidden");
+  if (tab !== "mail" && $("tab-mail").hasAttribute("aria-busy")) {
+    ++letterRequest;
+    $("tab-mail").removeAttribute("aria-busy");
+  }
+  if (tab !== "security") showPrivateFacts(false);
   currentTab = tab;
   document.querySelectorAll(".tab").forEach((button) => {
-    button.classList.toggle("active", button.dataset.tab === tab);
+    const selected = button.dataset.tab === tab;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-selected", String(selected));
+    button.tabIndex = selected ? 0 : -1;
   });
   document.querySelectorAll(".tab-panel").forEach((panel) => {
     panel.classList.toggle("active", panel.dataset.panel === tab);
   });
-  if (tab === "settings" && state) renderSettings({ force: false });
-  if (tab === "security" && state) renderSecurity();
+  renderOnboarding();
+  renderPanel();
   if (tab === "conversations" && state) {
-    renderConversations();
     if (selectedConversationCode && !conversationLoadingCode) {
       void loadConversation(selectedConversationCode, { reset: false, scroll: false, silent: true });
     }
   }
 }
 
+function openConversation(code) {
+  selectedConversationCode = null;
+  switchTab("conversations");
+  void loadConversation(code, { reset: true, scroll: true });
+}
+
 /* ---------- 信箱 ---------- */
 
 function renderMail() {
   if (!state) return;
-  $("view-inbox-btn").classList.toggle("active", mailView === "inbox");
-  $("view-outbox-btn").classList.toggle("active", mailView === "outbox");
+  if (!selectedLetter) renderPostcard(state.letters.inbox.filter((l) => !l.readAt).length);
+  mailbox.render();
+  if (selectedLetter) renderLetterDetail(selectedLetter);
+}
 
-  const listNode = $("mail-list");
-  const emptyNode = $("mail-empty");
-  clear(listNode);
+function mailStateChanged() {
+  stateGeneration++;
+  lastRenderedStateSignature = JSON.stringify(state);
+  renderHeader();
+  if (currentTab === "mail") renderMail();
+  if (currentTab === "conversations") renderConversationList();
+}
 
-  const source = mailView === "inbox" ? state.letters.inbox : state.letters.outbox;
-  const list = [...(source || [])].sort(compareConversationDescending);
+function summaryFor(id) {
+  return state.letters.inbox.find((item) => item.id === id) || state.letters.outbox.find((item) => item.id === id);
+}
 
-  if (!list.length) {
-    emptyNode.textContent = mailView === "inbox" ? "收件箱还是空的。把好友卡发给朋友，互相写封信吧。" : "还没有寄出的信。";
-    emptyNode.classList.remove("hidden");
-    return;
-  }
-  emptyNode.classList.add("hidden");
-
-  for (const item of list) {
-    const isInbox = item.direction === "in";
-    const unread = isInbox && !item.readAt;
-    const who = isInbox
-      ? `来自 ${labelForCode(item.fromCode, item.fromName)}`
-      : `寄给 ${labelForCode(item.toCode, item.toName)}`;
-    const code = isInbox ? item.fromCode : item.toCode;
-    const time = fmtTime(observedLetterTime(item));
-    const sanctionBadge = sanctionInlineBadge(sanctionForPeer(code));
-
-    const top = el(
-      "div",
-      { class: "mail-top" },
-      el(
-        "span",
-        { class: "mail-from" },
-        unread ? el("span", { class: "unread-dot", title: "未读" }) : null,
-        who,
-        code ? el("span", { class: "badge", text: code }) : null,
-        item.pondName ? el("span", { class: "badge", text: `鱼塘 · ${item.pondName}` }) : null,
-        sanctionBadge
-      ),
-      el("span", { class: "mail-time", text: time })
-    );
-
-    const button = el(
-      "button",
-      {
-        type: "button",
-        class: `mail-item${selectedLetterId === item.id ? " selected" : ""}`,
-        onClick: () => openLetter(item.id),
-      },
-      top,
-      el("div", { class: "mail-preview", text: item.preview || "" })
-    );
-    listNode.appendChild(button);
+async function openLetter(id, navigating = false) {
+  const token = ++letterRequest;
+  const previous = selectedLetterId;
+  const scroll = $("mail-scroll");
+  if (!previous) listPosition = scroll.scrollTop;
+  $("tab-mail").setAttribute("aria-busy", "true");
+  try {
+    const { letter } = await api("/letter?id=" + encodeURIComponent(id));
+    const summary = summaryFor(id);
+    if (letter.readAt && summary) summary.readAt = letter.readAt;
+    if (token !== letterRequest || currentTab !== "mail") {
+      mailStateChanged();
+      return;
+    }
+    if (!navigating) letterOrder = mailbox.reveal(letter);
+    selectedLetter = letter;
+    selectedLetterId = id;
+    $("tab-mail").classList.add("reading");
+    $("letter-detail").classList.remove("hidden");
+    mailStateChanged();
+    document.querySelector(".letter-scroll").scrollTop = 0;
+    const row = scroll.querySelector(".selected");
+    if (row && scroll.clientHeight) {
+      row.scrollIntoView({ block: "nearest" });
+      listPosition = scroll.scrollTop;
+    }
+    if (bodyHits.length) {
+      showBodyHit(0, true);
+      bodyHits[0].focus({ preventScroll: true });
+    } else $("detail-meta").focus({ preventScroll: true });
+  } catch (error) {
+    if (letterRequest === token) toast(error.message, "error");
+  } finally {
+    if (letterRequest === token) $("tab-mail").removeAttribute("aria-busy");
   }
 }
 
-async function openLetter(id) {
-  try {
-    const data = await api(`/letter?id=${encodeURIComponent(id)}`);
-    selectedLetterId = id;
-    renderLetterDetail(data.letter);
-    $("letter-detail").classList.remove("hidden");
-    $("letter-detail").scrollIntoView({ behavior: "smooth", block: "nearest" });
-    await loadState({ silent: true });
-    renderMail();
-  } catch (error) {
-    toast(error.message, "error");
+function stepLetter(direction) {
+  const index = letterOrder.indexOf(selectedLetterId);
+  const id = letterOrder[index + direction];
+  if (index >= 0 && id) void openLetter(id, true);
+}
+
+function iconButton(name, label, handler) {
+  return el("button", {
+    class: "icon-btn", type: "button", title: label, "aria-label": label, onClick: handler,
+  }, ui.icon(name));
+}
+
+function showBodyHit(index, scroll = false) {
+  if (!bodyHits.length) return;
+  bodyHits[hitIndex]?.removeAttribute("aria-current");
+  hitIndex = (index + bodyHits.length) % bodyHits.length;
+  const hit = bodyHits[hitIndex];
+  hit.setAttribute("aria-current", "true");
+  $("hit-count").textContent = (hitIndex + 1) + " / " + bodyHits.length;
+  if (scroll) {
+    const pane = hit.closest(".letter-scroll");
+    const top = hit.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+    pane.scrollTop += top - pane.clientHeight / 3;
   }
+}
+
+function currentBodyHitVisible() {
+  const hit = bodyHits[hitIndex];
+  const pane = hit?.closest(".letter-scroll");
+  if (!pane || !pane.clientHeight) return false;
+  const bounds = pane.getBoundingClientRect();
+  return Array.from(hit.getClientRects()).some((rect) =>
+    rect.bottom > bounds.top && rect.top < bounds.bottom && rect.right > bounds.left && rect.left < bounds.right
+  );
+}
+
+function renderReaderBody(letter) {
+  const query = mailbox.searchText();
+  const body = letter.body || "";
+  if (readerContent?.id === letter.id && readerContent.body === body && readerContent.query === query) return;
+  readerContent = { id: letter.id, body, query };
+  const parts = document.createDocumentFragment();
+  bodyHits = [];
+  hitIndex = 0;
+  let start = 0;
+  if (query) {
+    // Only literal search terms; whitespace matches the search service's normalization.
+    const words = query.split(" ").map((w) => w.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&"));
+    const pattern = new RegExp(words.join("\\s+"), "giu");
+    for (const match of body.matchAll(pattern)) {
+      const hit = el("mark", { text: match[0], tabindex: "-1" });
+      parts.append(body.slice(start, match.index), hit);
+      bodyHits.push(hit);
+      start = match.index + match[0].length;
+    }
+  }
+  parts.append(body.slice(start));
+  $("detail-body").replaceChildren(parts);
+  $("hit-nav").hidden = bodyHits.length < 2;
+  if (bodyHits.length) showBodyHit(0);
 }
 
 function renderLetterDetail(letter) {
-  const selfName = state?.settings?.displayName || "我";
-  const fromName = letter.direction === "in"
-    ? labelForCode(letter.fromCode, letter.fromName)
-    : `我（${letter.fromName || selfName}）`;
-  const toName = letter.direction === "in"
-    ? `我（${letter.toName || selfName}）`
-    : labelForCode(letter.toCode, letter.toName);
-  const fromLabel = `${fromName}${letter.fromCode ? ` · ${letter.fromCode}` : ""}`;
-  const toLabel = `${toName}${letter.toCode ? ` · ${letter.toCode}` : ""}`;
-  const parts = [
-    `${fromLabel} → ${toLabel}`,
-    fmtTime(observedLetterTime(letter)),
-  ];
-  if (letter.pondName) parts.push(`鱼塘：${letter.pondName}`);
-  if (letter.status === "failed") parts.push("状态：发送失败");
-  const peerCode = letter.direction === "in" ? letter.fromCode : letter.toCode;
-  const peerSanction = sanctionForPeer(peerCode);
-  if (peerSanction?.effectiveStatus === "active") {
-    parts.push(`对方状态：${SANCTION_LEVEL_LABELS[peerSanction.level] || "处置中"}`);
+  const summary = summaryFor(letter.id);
+  const incoming = letter.direction === "in";
+  const code = incoming ? letter.fromCode : letter.toCode;
+  const friend = friendByCode(code);
+  const name = labelForCode(code, incoming ? letter.fromName : letter.toName);
+  const time = observedLetterTime(letter);
+  const index = letterOrder.indexOf(letter.id);
+  $("detail-prev").disabled = index <= 0;
+  $("detail-next").disabled = index < 0 || index >= letterOrder.length - 1;
+  const tools = $("detail-tools");
+  tools.replaceChildren();
+  if (summary) {
+    tools.appendChild(mailbox.starButton(summary));
+    if (incoming) tools.appendChild(iconButton(summary.readAt ? "mail" : "open", summary.readAt ? "标为未读" : "标为已读",
+      () => mailbox.mark([letter.id], summary.readAt ? "unread" : "read")));
   }
-  $("detail-meta").textContent = parts.join(" · ");
-  $("detail-body").textContent = letter.body || "";
+  tools.append(
+    iconButton("copy", "复制正文", () => copyText(letter.body, "正文已复制")),
+    iconButton("font", "调整字号", () => {
+      const anchorHit = currentBodyHitVisible();
+      readerScale = (readerScale + 1) % 3;
+      $("detail-body").dataset.scale = readerScale;
+      // Preserve an in-view hit on reflow, but never pull the reader back
+      // when they have intentionally scrolled elsewhere in the letter.
+      if (anchorHit && !currentBodyHitVisible()) showBodyHit(hitIndex, true);
+      toast(["标准字号", "大字号", "特大字号"][readerScale]);
+    }),
+  );
 
+  const heading = el("div", { class: "letter-peer" },
+    el("h2", {}, incoming ? "" : "致 ", name, sanctionInlineBadge(sanctionForPeer(code))),
+    el("div", { class: "meta-line" },
+      el("time", { text: fmtTime(time), datetime: time }), code ? " · " + code : ""),
+    letter.pondName ? el("span", { class: "badge", text: "鱼塘 · " + letter.pondName }) : null,
+  );
+  const postmark = el("div", { class: "postmark", "aria-hidden": "true" },
+    ui.sticker(incoming ? "post" : "write"), el("span", { text: "鱼塘邮局" }));
+  $("detail-meta").replaceChildren(ui.avatar(code), heading, postmark);
+  renderReaderBody(letter);
+
+  const extras = $("detail-extras");
+  extras.replaceChildren();
+  if (letter.status === "failed") {
+    extras.append(el("div", { class: "privacy-warning", text: "这封信寄出失败，请先核对发件记录，再决定是否重新编辑。" }));
+  }
+  if (!friend) extras.append(el("p", { class: "hint", text: "对方已不在鱼友列表中，只能查看历史书信。" }));
   const actions = $("detail-actions");
-  clear(actions);
-
-  const friendCode = letter.direction === "in" ? letter.fromCode : letter.toCode;
-  const friend = friendCode ? (state.friends || []).find((f) => f.code === friendCode) : null;
+  const action = (iconName, label, handler, variant = "") =>
+    el("button", { type: "button", class: "btn " + variant, onClick: handler }, ui.icon(iconName), label);
+  actions.replaceChildren();
+  if (code) actions.append(action("chats", "查看往来", () => openConversation(code), "ghost history-link"));
+  if (incoming) actions.append(iconButton("flag", "举报这封信", () => openReportPanel(code, { letterId: letter.id })));
+  actions.append(el("div", { class: "spacer" }));
   if (friend) {
-    actions.appendChild(
-      el("button", {
-        type: "button",
-        class: "btn",
-        text: "回信",
-        onClick: () =>
-          openCompose({
-            toType: "friend",
-            toId: friend.code,
-            replyTo: letter.id,
-          }),
-      })
-    );
-  }
-
-  if (Array.isArray(letter.members) && letter.members.length > 0) {
-    actions.appendChild(
-      el("button", {
-        type: "button",
-        class: "btn",
-        text: `回复全部（${letter.members.length} 位鱼友）`,
-        onClick: () =>
-          openCompose({
-            toType: "members",
-            toId: "",
-            replyTo: letter.id,
-            label: `回复全部（${letter.members.length} 位鱼友）`,
-          }),
-      })
-    );
-  }
-
-  if (letter.direction === "in") {
-    actions.appendChild(
-      el("button", {
-        type: "button",
-        class: "btn",
-        text: "让鱼回信",
-        onClick: () => askFishReply(letter.id),
-      })
-    );
-    actions.appendChild(
-      el("button", {
-        type: "button",
-        class: "btn danger",
-        text: "举报",
-        onClick: () => openReportPanel(letter.fromCode, { letterId: letter.id }),
-      })
-    );
+    if (incoming) actions.append(action("smile", "让鱼回信", (event) => askFishReply(letter.id, event.currentTarget)));
+    if (letter.members?.length) {
+      actions.append(action("friends", "回复全部", () => openCompose({ toType: "members", replyTo: letter.id, letter })));
+    }
+    actions.append(action(incoming ? "reply" : "feather",
+      incoming ? "回信" : letter.status === "failed" ? "重新编辑" : "再写一封",
+      () => openCompose({
+        toType: "friend", toId: code,
+        replyTo: incoming ? letter.id : undefined, letter: incoming ? letter : undefined,
+        body: letter.status === "failed" ? letter.body : undefined,
+      }), "primary"));
   }
 }
 
-function closeLetterDetail() {
+function closeLetterDetail(restoreFocus = true) {
+  ++letterRequest;
+  const id = selectedLetterId;
   selectedLetterId = null;
+  selectedLetter = null;
+  $("tab-mail").classList.remove("reading");
+  $("tab-mail").removeAttribute("aria-busy");
   $("letter-detail").classList.add("hidden");
+  $("detail-body").replaceChildren();
+  readerContent = null;
+  bodyHits = [];
+  $("hit-nav").hidden = true;
   renderMail();
+  if (restoreFocus && id) {
+    const scroll = $("mail-scroll");
+    scroll.scrollTop = listPosition;
+    const item = scroll.querySelector('[data-id="' + CSS.escape(id) + '"] .mail-item');
+    (item || $("mail-search")).focus({ preventScroll: true });
+    item?.scrollIntoView({ block: "nearest" });
+  }
 }
 
 /* ---------- 鱼友往来 ---------- */
@@ -655,8 +793,7 @@ function renderConversationList() {
         return haystack.includes(query);
       })
     : entries;
-  const totalLetters = entries.reduce((sum, entry) => sum + entry.letters.length, 0);
-  $("conversation-count").textContent = `${entries.length} 位 · ${totalLetters} 封`;
+  $("conversation-count").textContent = visible.length + " 位鱼友 · " + entries.reduce((sum, e) => sum + e.letters.length, 0) + " 封";
 
   if (!visible.length) {
     listNode.appendChild(
@@ -668,53 +805,64 @@ function renderConversationList() {
   for (const entry of visible) {
     const title = conversationTitle(entry);
     const fishName = entry.friend?.name || entry.name || "";
-    const subtitleParts = [];
-    if (entry.friend?.remark && fishName && entry.friend.remark !== fishName) {
-      subtitleParts.push(`鱼名：${fishName}`);
-    }
-    subtitleParts.push(entry.code);
-    if (!entry.friend) subtitleParts.push("已不在鱼友列表");
     const latest = entry.latest;
-    const preview = latest
-      ? bodyPreview(latest.preview || latest.body || "", 90) || "（空信）"
-      : "还没有往来，写第一封吧";
-    const button = el(
-      "button",
-      {
-        type: "button",
-        class: `conversation-item${selectedConversationCode === entry.code ? " selected" : ""}`,
-        "aria-pressed": selectedConversationCode === entry.code ? "true" : "false",
-        onClick: () => void loadConversation(entry.code, { reset: true, scroll: true }),
-      },
-      el("span", { class: "conversation-avatar", text: Array.from(title)[0] || "鱼" }),
-      el(
-        "span",
-        { class: "conversation-item-body" },
-        el(
-          "span",
-          { class: "conversation-item-top" },
-          el(
-            "span",
-            { class: "conversation-item-title" },
-            title,
-            sanctionInlineBadge(sanctionForPeer(entry.code))
-          ),
-          entry.unread
-            ? el("span", { class: "conversation-unread", text: `${entry.unread} 未读` })
-            : el("span", { class: "conversation-item-time", text: latest ? fmtTime(observedLetterTime(latest)) : "" })
-        ),
-        el("span", { class: "conversation-item-sub", text: subtitleParts.join(" · ") }),
-        el("span", { class: "conversation-item-preview", text: preview }),
-        el(
-          "span",
-          { class: "conversation-item-foot" },
-          el("span", { text: entry.letters.length ? `共 ${entry.letters.length} 封` : "尚无书信" }),
-          latest ? el("span", { class: "conversation-item-time", text: fmtTime(observedLetterTime(latest)) }) : null
-        )
-      )
-    );
-    listNode.appendChild(button);
+    const when = latest ? observedLetterTime(latest) : "";
+    const time = fmtDayLabel(when) === "今天" ? fmtClock(when) : fmtTime(when).slice(0, 10);
+    const subtitle = entry.friend ? (entry.friend.remark && entry.friend.name ? fishName + " · " : "") + entry.letters.length + " 封" : "历史往来";
+    const preview = latest ? (latest.direction === "out" ? "我发出 · " : "") + latest.preview : "还没有往来，写第一封吧";
+    const item = el("button", {
+      type: "button",
+      class: "conversation-item" + (selectedConversationCode === entry.code ? " selected" : ""),
+      "aria-pressed": String(selectedConversationCode === entry.code),
+      onClick: () => void loadConversation(entry.code, { reset: true, scroll: true }),
+    },
+    ui.avatar(entry.code),
+    el("span", { class: "conversation-item-body" },
+      el("span", { class: "mail-top" },
+        el("span", { class: "mail-from", text: title }),
+        sanctionInlineBadge(sanctionForPeer(entry.code)),
+        el("span", { class: "mail-time", text: time })),
+      el("span", { class: "mail-preview", text: preview }),
+      el("span", { class: "conversation-item-sub" },
+        el("span", { text: subtitle }),
+        entry.unread ? el("span", { class: "conversation-unread", text: entry.unread + " 未读" }) : null)));
+    listNode.appendChild(item);
   }
+}
+
+function closeConversation() {
+  ++conversationRequestId;
+  selectedConversationCode = null;
+  activeConversation = null;
+  conversationLoadingCode = null;
+  renderConversations();
+  $("conversation-search").focus({ preventScroll: true });
+}
+
+function searchTimeline() {
+  const query = $("timeline-query").value.trim().toLowerCase();
+  const nodes = $("conversation-timeline").children;
+  let day = null;
+  let matched = 0;
+  for (const node of nodes) {
+    if (node.classList.contains("timeline-day")) {
+      day = node;
+      day.hidden = !!query;
+      continue;
+    }
+    const body = node.querySelector(".timeline-body");
+    if (!body) continue;
+    const text = body.textContent;
+    const at = query ? text.toLowerCase().indexOf(query) : 0;
+    node.hidden = at < 0;
+    if (node.hidden) continue;
+    if (day) day.hidden = false;
+    matched++;
+    if (!query) body.textContent = text;
+    else body.replaceChildren(text.slice(0, at), el("mark", { text: text.slice(at, at + query.length) }), text.slice(at + query.length));
+  }
+  $("timeline-matches").textContent = matched ? matched + " 封" : query ? "没有匹配" : "";
+  $("conversation-timeline").classList.toggle("no-results", !!query && !matched);
 }
 
 function conversationSignature(conversation, currentFriend, fallbackFriend) {
@@ -724,6 +872,7 @@ function conversationSignature(conversation, currentFriend, fallbackFriend) {
     : "";
   return JSON.stringify([
     conversation.code,
+    sanctionForPeer(conversation.code),
     currentFriend
       ? [currentFriend.code, currentFriend.name || "", currentFriend.remark || ""]
       : ["", fallbackFriend?.name || "", fallbackFriend?.remark || "", lastPeerName],
@@ -746,6 +895,7 @@ function conversationSignature(conversation, currentFriend, fallbackFriend) {
 }
 
 function renderConversationDetail(conversation, { loading = false } = {}) {
+  $("tab-conversations").classList.toggle("conversation-active", !!selectedConversationCode);
   const emptyNode = $("conversation-empty");
   const viewNode = $("conversation-view");
   const timeline = $("conversation-timeline");
@@ -754,9 +904,9 @@ function renderConversationDetail(conversation, { loading = false } = {}) {
     clear(timeline);
     viewNode.classList.add("hidden");
     emptyNode.classList.remove("hidden");
-    emptyNode.textContent = loading
-      ? "正在读取这只鱼的往来记录…"
-      : "从左侧选择一位鱼友，即可按时间顺序查看双方的来信和回信。";
+    emptyNode.replaceChildren(ui.sticker(loading ? "find" : "rice"),
+      el("h2", { text: loading ? "正在找信…" : "一人一叠，慢慢读" }),
+      el("p", { text: loading ? "稍等一下" : "选一位鱼友，沿着时间翻看你们的往来。" }));
     return;
   }
   emptyNode.classList.add("hidden");
@@ -790,39 +940,12 @@ function renderConversationDetail(conversation, { loading = false } = {}) {
       el("button", {
         type: "button",
         class: "btn primary small",
-        text: "写新信",
-        onClick: () => {
-          switchTab("mail");
-          openCompose({ toType: "friend", toId: currentFriend.code });
-        },
-      })
+        onClick: () => openCompose({ toType: "friend", toId: currentFriend.code }),
+      }, ui.icon("feather"), "写新信")
     );
-    actions.appendChild(
-      el("button", {
-        type: "button",
-        class: "btn small",
-        text: "编辑备注",
-        onClick: () => {
-          switchTab("friends");
-          requestAnimationFrame(() => {
-            const card = document.getElementById(`friend-${currentFriend.code}`);
-            const input = card?.querySelector(".friend-remark-form input");
-            if (!card || !input) return;
-            card.scrollIntoView({ behavior: "smooth", block: "center" });
-            input.focus();
-          });
-        },
-      })
-    );
+    actions.appendChild(iconButton("edit", "编辑备注", () => focusFriend(currentFriend.code)));
   }
-  actions.appendChild(
-    el("button", {
-      type: "button",
-      class: "btn small danger",
-      text: "举报该鱼",
-      onClick: () => openReportPanel(conversation.code),
-    })
-  );
+  actions.appendChild(iconButton("flag", "举报该鱼", () => openReportPanel(conversation.code)));
 
   const note = $("conversation-note");
   const noticeParts = [];
@@ -853,6 +976,7 @@ function renderConversationDetail(conversation, { loading = false } = {}) {
   clear(timeline);
   if (!conversation.letters.length) {
     timeline.appendChild(emptyHint("你们还没有书信往来。"));
+    searchTimeline();
     return;
   }
   let lastDay = "";
@@ -865,6 +989,7 @@ function renderConversationDetail(conversation, { loading = false } = {}) {
     }
     timeline.appendChild(renderConversationBubble(letter, currentFriend));
   }
+  searchTimeline();
   if (hadTimeline) {
     timeline.scrollTop = nearBottom ? timeline.scrollHeight : previousScrollTop;
   }
@@ -895,63 +1020,38 @@ function renderConversationBubble(letter, currentFriend) {
 
   if (!outgoing && currentFriend) {
     const actions = el("div", { class: "timeline-actions" });
-    actions.appendChild(
-      el("button", {
-        type: "button",
-        class: "btn small",
-        text: "回信",
-        onClick: () => {
-          switchTab("mail");
-          openCompose({
-            toType: "friend",
-            toId: currentFriend.code,
-            replyTo: letter.id,
-          });
-        },
-      })
-    );
-    if (Array.isArray(letter.members) && letter.members.length > 0) {
-      actions.appendChild(
-        el("button", {
-          type: "button",
-          class: "btn small",
-          text: `回复全部（${letter.members.length} 位鱼友）`,
-          onClick: () => {
-            switchTab("mail");
-            openCompose({
-              toType: "members",
-              toId: "",
-              replyTo: letter.id,
-              label: `回复全部（${letter.members.length} 位鱼友）`,
-            });
-          },
-        })
-      );
+    actions.append(el("button", {
+      type: "button", class: "text-btn", text: "回信",
+      onClick: () => openCompose({ toType: "friend", toId: currentFriend.code, replyTo: letter.id, letter }),
+    }));
+    if (letter.members?.length) {
+      actions.append(el("button", {
+        type: "button", class: "text-btn", text: "回复全部",
+        onClick: () => openCompose({ toType: "members", replyTo: letter.id, letter }),
+      }));
     }
-    actions.appendChild(
-      el("button", {
-        type: "button",
-        class: "btn small ghost",
-        text: "让鱼回信",
-        onClick: () => void askFishReply(letter.id),
-      })
-    );
+    actions.append(el("button", {
+      type: "button", class: "text-btn", text: "让鱼回信",
+      onClick: (e) => askFishReply(letter.id, e.currentTarget),
+    }));
     bubble.appendChild(actions);
   }
-  return el("div", { class: `timeline-row ${outgoing ? "out" : "in"}` }, bubble);
+  return el("div", { class: "timeline-row " + (outgoing ? "out" : "in") },
+    outgoing ? ui.sticker("post") : ui.avatar(letter.fromCode), bubble);
 }
 
 async function loadConversation(code, { reset = false, scroll = false, silent = false } = {}) {
   const requestId = ++conversationRequestId;
   selectedConversationCode = code;
   if (reset) {
+    $("timeline-query").value = "";
     activeConversation = null;
     conversationLoadingCode = code;
     renderConversationList();
     renderConversationDetail(null, { loading: true });
   }
   try {
-    const data = await api(`/conversation?code=${encodeURIComponent(code)}`);
+    const data = await api("/conversation?code=" + encodeURIComponent(code) + "&markRead=" + (reset ? "1" : "0"));
     if (requestId !== conversationRequestId || selectedConversationCode !== code) return;
     conversationLoadingCode = null;
     activeConversation = {
@@ -963,8 +1063,7 @@ async function loadConversation(code, { reset = false, scroll = false, silent = 
       const changed = signature !== lastRenderedStateSignature;
       state = data.state;
       if (changed) {
-        lastRenderedStateSignature = signature;
-        renderAll();
+        renderAll({ signature });
       } else {
         renderConversationList();
         renderConversationDetail(activeConversation);
@@ -993,133 +1092,77 @@ async function loadConversation(code, { reset = false, scroll = false, silent = 
 }
 
 function openCompose(context = {}) {
-  composeContext = context;
-  const select = $("compose-to");
-  clear(select);
-  select.disabled = false;
-
-  if (context.toType === "members") {
-    select.appendChild(el("option", { value: "members", text: context.label || "回复全部" }));
-    select.disabled = true;
-    $("compose-to-hint").textContent = "将回复这封信里的鱼塘成员。";
-  } else {
-    const friends = state.friends || [];
-    const ponds = state.ponds || [];
-    if (friends.length) {
-      const group = el("optgroup", { label: "鱼友" });
-      for (const friend of friends) {
-        group.appendChild(
-          el("option", { value: `friend:${friend.code}`, text: `${friendLabel(friend)}（${friend.code}）` })
-        );
-      }
-      select.appendChild(group);
-    }
-    if (ponds.length) {
-      const group = el("optgroup", { label: "鱼塘" });
-      for (const pond of ponds) {
-        group.appendChild(
-          el("option", { value: `pond:${pond.id}`, text: `${pond.name}（${pond.members.length} 位成员）` })
-        );
-      }
-      select.appendChild(group);
-    }
-    if (!friends.length && !ponds.length) {
-      select.appendChild(el("option", { value: "", text: "还没有鱼友或鱼塘" }));
-      $("compose-to-hint").textContent = "先去「鱼友」导入好友卡添加鱼友。";
-    } else if (context.toType === "friend" && context.toId) {
-      select.value = `friend:${context.toId}`;
-      $("compose-to-hint").textContent = "";
-    } else if (context.toType === "pond" && context.toId) {
-      select.value = `pond:${context.toId}`;
-      $("compose-to-hint").textContent = "";
-    } else {
-      $("compose-to-hint").textContent = "";
-    }
-  }
-
-  $("compose-title").textContent = context.replyTo ? "回信" : "写一封信";
-  $("compose-body").value = context.body || "";
-  $("compose-panel").classList.remove("hidden");
-  $("compose-panel").scrollIntoView({ behavior: "smooth", block: "nearest" });
-  $("compose-body").focus();
+  return composer.open(context);
 }
 
-function closeCompose() {
-  composeContext = null;
-  $("compose-panel").classList.add("hidden");
-  $("compose-form").reset();
-  $("compose-to").disabled = false;
-  $("compose-to-hint").textContent = "";
-}
-
-async function submitCompose(event) {
-  event.preventDefault();
-  const body = $("compose-body").value.trim();
-  if (!body) return toast("请填写正文", "error");
-
-  let toType;
-  let toId;
-  if (composeContext && composeContext.toType === "members") {
-    toType = "members";
-    toId = undefined;
-  } else {
-    const value = $("compose-to").value;
-    if (!value) return toast("请先添加鱼友或鱼塘", "error");
-    const index = value.indexOf(":");
-    toType = value.slice(0, index);
-    toId = value.slice(index + 1);
-  }
-
-  const button = $("compose-send-btn");
-  button.disabled = true;
-  try {
-    const payload = {
-      toType,
-      toId,
-      body,
-      replyTo: composeContext && composeContext.replyTo ? composeContext.replyTo : undefined,
-    };
-    let data;
-    try {
-      data = await api("/letters-send", { method: "POST", body: payload });
-    } catch (error) {
-      if (!isPrivacyError(error)) throw error;
-      if (!window.confirm(`${error.message}\n\n确认仍然寄出吗？`)) {
-        toast("已取消寄出，内容仍保留在编辑框中", "info");
-        return;
-      }
-      data = await api("/letters-send", {
-        method: "POST",
-        body: { ...payload, confirmPrivate: true },
-      });
-    }
-    const sent = Number(data.sent) || 0;
-    const errors = Array.isArray(data.errors) ? data.errors : [];
-    if (errors.length) {
-      toast(`已寄出 ${sent} 封，另有未完成项：${errors[0]}`, "error");
-    } else {
-      toast(`信已寄出（${sent} 封）`, "ok");
-    }
-    closeCompose();
-    await loadState({ silent: true });
-  } catch (error) {
-    toast(error.message, "error");
-    await loadState({ silent: true }).catch(() => {});
-  } finally {
-    button.disabled = false;
+function applyState(next) {
+  state = next;
+  renderAll();
+  if (currentTab === "conversations" && selectedConversationCode && !conversationLoadingCode) {
+    void loadConversation(selectedConversationCode, { scroll: true, silent: true });
   }
 }
 
-async function askFishReply(letterId) {
+const fishReplyRequests = new Set();
+async function askFishReply(letterId, button) {
+  if (fishReplyRequests.has(letterId)) return;
+  fishReplyRequests.add(letterId);
+  if (button) button.disabled = true;
   try {
     await api("/ask-fish", { method: "POST", body: { action: "reply", letterId } });
-    toast("已请鱼看信并起草回信，草稿会出现在「草稿与待确认」", "ok");
+    toast("已请鱼起草回信，可在草稿里查看", "ok");
   } catch (error) {
     toast(error.message, "error");
+  } finally {
+    fishReplyRequests.delete(letterId);
+    if (button) button.disabled = false;
   }
 }
 
 /* ---------- 鱼友 ---------- */
+
+function selectSection(tab, key) {
+  if (tab === "security" && key !== "private") showPrivateFacts(false);
+  const panel = $("tab-" + tab);
+  panel.querySelectorAll("[data-section]").forEach((button) => {
+    button.setAttribute("aria-pressed", String(button.dataset.section === key));
+  });
+  panel.querySelectorAll("[data-view]").forEach((view) => { view.hidden = view.dataset.view !== key; });
+  if (tab === "settings") $("settings-form").hidden = key === "audit";
+  panel.scrollTop = 0;
+}
+
+function filterFriends() {
+  const query = $("friends-query").value.trim().toLowerCase();
+  let visible = 0;
+  for (const card of $("friends-list").children) {
+    card.hidden = !card.dataset.search.includes(query);
+    if (!card.hidden) visible++;
+  }
+  const empty = $("no-friends");
+  empty.hidden = !!visible;
+  const hasFriends = !!state?.friends.length;
+  empty.querySelector("p").textContent = hasFriends ? "找不到这位鱼友。" : "还没有鱼友，先来交换好友卡吧。";
+  const action = empty.querySelector("button");
+  action.textContent = hasFriends ? "清除搜索" : "去添加";
+  action.onclick = () => {
+    if (!hasFriends) return selectSection("friends", "add");
+    $("friends-query").value = "";
+    filterFriends();
+  };
+}
+
+function focusFriend(code) {
+  switchTab("friends");
+  selectSection("friends", "directory");
+  $("friends-query").value = "";
+  filterFriends();
+  const card = $("friend-" + code);
+  if (!card) return;
+  card.querySelector("details").open = true;
+  card.scrollIntoView({ block: "nearest" });
+  card.querySelector(".friend-remark-form input")?.focus({ preventScroll: true });
+}
 
 function renderFriends() {
   if (!state) return;
@@ -1130,16 +1173,16 @@ function renderFriends() {
   renderRequestList($("friend-requests-in"), incoming, true);
   renderRequestList($("friend-requests-out"), outgoing, false);
 
+  $("friends-total").textContent = state.friends.length;
+  ui.counter($("requests-total"), incoming.length);
   const friendsNode = $("friends-list");
+  for (const code of unsavedRemarks.keys()) if (!friendByCode(code)) unsavedRemarks.delete(code);
+  const expanded = new Set(Array.from(friendsNode.querySelectorAll("details[open]")).map((node) => node.closest(".friend-card").id));
   clear(friendsNode);
-  const friends = state.friends || [];
-  if (!friends.length) {
-    friendsNode.appendChild(emptyHint("还没有鱼友。复制好友卡发给朋友，或者粘贴对方的好友卡来添加。"));
-  } else {
-    for (const friend of friends) {
+  for (const friend of state.friends) {
       const select = el(
         "select",
-        { onchange: (event) => updateFriendAutoSend(friend.code, event.target.value) },
+        { "aria-label": friend.name + "的自主寄信", onchange: (event) => updateFriendAutoSend(friend, event.currentTarget) },
         el("option", { value: "null", text: "跟随全局", selected: friend.autoSend === null }),
         el("option", { value: "false", text: "必须确认", selected: friend.autoSend === false }),
         el("option", { value: "true", text: "允许自主", selected: friend.autoSend === true })
@@ -1147,7 +1190,12 @@ function renderFriends() {
       const remarkInput = el("input", {
         type: "text",
         maxlength: "60",
-        value: friend.remark || "",
+        value: unsavedRemarks.get(friend.code) ?? friend.remark ?? "",
+        onInput: (event) => {
+          const value = event.target.value;
+          if (value === (friend.remark || "")) unsavedRemarks.delete(friend.code);
+          else unsavedRemarks.set(friend.code, value);
+        },
         placeholder: "本地备注，比如：阿明家的鱼",
         "aria-label": `给 ${friend.name || friend.code} 添加本地备注`,
       });
@@ -1182,70 +1230,38 @@ function renderFriends() {
         : friend.effectiveAutoSend
           ? "可自主寄出"
           : "需主人确认";
-      friendsNode.appendChild(
-        el(
-          "div",
-          {
-            class: `item-card${sanction?.effectiveStatus === "active" ? ` has-sanction sanction-surface-${sanctionDisplay(sanction).className}` : ""}`,
-            id: `friend-${friend.code}`,
-          },
-          el(
-            "div",
-            { class: "item-head" },
-            el(
-              "div",
-              {},
-              el(
-                "div",
-                { class: "item-title" },
-                displayTitle,
-                " ",
-                el("span", {
-                  class: `badge${friend.effectiveAutoSend && !sanction ? " ok" : ""}`,
-                  text: autonomyLabel,
-                }),
-                sanctionBadge
-              ),
-              el("div", {
-                class: "item-sub",
-                text: `${fishNamePart}${friend.code} · ${friend.emailMasked} · ${fmtTime(friend.addedAt)}`,
-              }),
-              sanction && sanction.effectiveStatus === "active"
-                ? el("div", {
-                    class: "item-sub sanction-detail",
-                    text: [sanctionDisplay(sanction).detail, sanction.summary].filter(Boolean).join(" · "),
-                  })
-                : null
-            ),
-            el(
-              "div",
-              { class: "item-actions" },
-              select,
-              el("button", {
-                type: "button",
-                class: "btn small",
-                text: "举报",
-                onClick: () => openReportPanel(friend.code),
-              }),
-              el("button", {
-                type: "button",
-                class: "btn small danger",
-                text: "拉黑",
-                onClick: () => blockFriend(friend),
-              }),
-              el("button", {
-                type: "button",
-                class: "btn small",
-                text: "移除",
-                onClick: () => removeFriend(friend),
-              })
-            )
-          ),
-          remarkForm
-        )
-      );
-    }
+      const id = "friend-" + friend.code;
+      const controls = el("details", { class: "friend-settings" },
+        el("summary", {}, ui.icon("sliders"), "管理"),
+        el("div", { class: "friend-options" },
+          el("span", { class: "item-sub", text: friend.emailMasked + " · 加于 " + fmtTime(friend.addedAt) }),
+          el("label", { class: "auto-option" }, "寄信方式", select),
+          remarkForm,
+          el("div", { class: "item-actions" },
+            el("button", { type: "button", class: "text-btn", text: "举报", onClick: () => openReportPanel(friend.code) }),
+            el("button", { type: "button", class: "text-btn danger", text: "移除鱼友", onClick: () => removeFriend(friend) }),
+            el("button", { type: "button", class: "text-btn danger", text: "拉黑", onClick: () => blockFriend(friend) }))));
+      controls.open = expanded.has(id);
+      const title = el("div", { class: "friend-id" },
+        ui.avatar(friend.code),
+        el("div", { class: "friend-main" },
+          el("div", { class: "item-title", text: displayTitle }),
+          el("div", { class: "item-sub", text: fishNamePart + friend.code })),
+        iconButton("copy", "复制" + displayTitle + "的鱼码", () => copyText(friend.code, "鱼码已复制")));
+      const card = el("article", {
+        class: "card friend-card" + (sanction ? " has-sanction sanction-surface-" + sanctionDisplay(sanction).className : ""),
+        id, dataset: { search: [friend.remark, friend.code, friend.name].join(" ").toLowerCase() },
+      }, title,
+      el("div", { class: "friend-state" },
+        el("span", { class: "badge" + (friend.effectiveAutoSend && !sanction ? " ok" : ""), text: autonomyLabel }), sanctionBadge),
+      sanction ? el("p", { class: "item-sub sanction-detail", text: [sanctionDisplay(sanction).detail, sanction.summary].filter(Boolean).join(" · ") }) : null,
+      el("div", { class: "friend-quick" },
+        el("button", { type: "button", class: "btn small", onClick: () => openCompose({ toType: "friend", toId: friend.code }) }, ui.icon("feather"), "写信"),
+        el("button", { type: "button", class: "btn small", onClick: () => openConversation(friend.code) }, ui.icon("chats"), "查看往来")),
+      controls);
+      friendsNode.appendChild(card);
   }
+  filterFriends();
 
   const blockedNode = $("blocked-list");
   clear(blockedNode);
@@ -1399,6 +1415,8 @@ async function previewFriendCard() {
   button.disabled = true;
   try {
     const data = await api("/friend-card-preview", { method: "POST", body: { card } });
+    if (card !== $("friend-card-input").value.trim()) return;
+    previewedCard = card;
     friendCardPreview = data.friend;
     renderFriendPreview();
   } catch (error) {
@@ -1413,6 +1431,7 @@ async function previewFriendCard() {
 async function sendFriendRequest() {
   const card = $("friend-card-input").value.trim();
   if (!card) return toast("请先粘贴好友卡", "error");
+  if (!friendCardPreview || previewedCard !== card) return toast("请重新预览这张好友卡", "error");
   const button = $("send-friend-request-btn");
   button.disabled = true;
   try {
@@ -1441,15 +1460,24 @@ async function decideFriendRequest(id, action) {
   }
 }
 
-async function updateFriendAutoSend(code, value) {
-  const parsed = value === "null" ? null : value === "true";
+async function updateFriendAutoSend(friend, select) {
+  const value = select.value === "null" ? null : select.value === "true";
+  const enables = value ?? state.settings.globalAutoSend;
+  select.disabled = true;
+  select.value = String(friend.autoSend ?? null);
   try {
-    await api("/friend", { method: "POST", body: { code, action: "auto-send", value: parsed } });
+    if (enables && !friend.effectiveAutoSend && !await ui.promptAction(
+      "符合自主寄信条件时，鱼可以直接给这位鱼友寄信。你可以随时改回「必须确认」。",
+      { title: "允许给「" + friendLabel(friend) + "」自主寄信？", accept: "允许自主寄信" },
+    )) return;
+    const data = await api("/friend", { method: "POST", body: { code: friend.code, action: "auto-send", value } });
+    applyState(data.state);
     toast("已更新该鱼友的寄信方式", "ok");
-    await loadState({ silent: true });
   } catch (error) {
     toast(error.message, "error");
     await loadState({ silent: true });
+  } finally {
+    select.disabled = false;
   }
 }
 
@@ -1460,6 +1488,7 @@ async function updateFriendRemark(friend, remark, button) {
       method: "POST",
       body: { code: friend.code, action: "remark", remark: String(remark || "") },
     });
+    unsavedRemarks.delete(friend.code);
     toast(String(remark || "").trim() ? "本地备注已保存" : "本地备注已清除", "ok");
     await loadState({ silent: true });
   } catch (error) {
@@ -1471,7 +1500,9 @@ async function updateFriendRemark(friend, remark, button) {
 }
 
 async function removeFriend(friend) {
-  if (!window.confirm(`确定移除鱼友「${friendLabel(friend, friend.name)}」吗？`)) return;
+  if (!await ui.promptAction("你和这位鱼友的历史书信会保留。", {
+    title: "移除鱼友「" + friendLabel(friend, friend.name) + "」？", accept: "移除鱼友", danger: true,
+  })) return;
   try {
     await api("/friend", { method: "POST", body: { code: friend.code, action: "remove" } });
     toast("已移除鱼友", "ok");
@@ -1483,11 +1514,9 @@ async function removeFriend(friend) {
 
 async function blockFriend(friend) {
   const label = friendLabel(friend, friend.name);
-  if (
-    !window.confirm(
-      `确定拉黑「${label}」吗？这会移除鱼友关系、退出相关鱼塘、阻止待寄草稿，之后来自该鱼的来信会被忽略；历史书信保留。`
-    )
-  ) return;
+  if (!await ui.promptAction("将移除鱼友关系和相关鱼塘成员记录，阻止待寄草稿并忽略后续来信。历史书信会保留。", {
+    title: "拉黑「" + label + "」？", accept: "确认拉黑", danger: true,
+  })) return;
   try {
     await api("/friend", { method: "POST", body: { code: friend.code, action: "block" } });
     toast("已拉黑该鱼友并清理待寄草稿", "ok");
@@ -1512,28 +1541,49 @@ async function unblockContact(contact) {
 
 /* ---------- 鱼塘 ---------- */
 
+const POND_CAPACITY = 19;
+
+function selectedMembers() {
+  return [...$("pond-members").querySelectorAll("input:checked")].map((input) => input.value);
+}
+
+function filterPondMembers() {
+  const query = $("pond-search").value.trim().toLowerCase();
+  const count = selectedMembers().length;
+  $("pond-selected").textContent = `已选 ${count} / ${POND_CAPACITY}`;
+  const rows = $("pond-members").querySelectorAll("label");
+  let matches = 0;
+  for (const row of rows) {
+    row.hidden = !!query && !row.textContent.toLowerCase().includes(query);
+    if (!row.hidden) matches++;
+    const input = row.querySelector("input");
+    input.disabled = !input.checked && count >= POND_CAPACITY;
+  }
+  $("pond-no-match").hidden = !rows.length || matches > 0;
+}
+
 function populatePondMembers(selectedCodes = null) {
   const container = $("pond-members");
-  const previous = selectedCodes || [...container.querySelectorAll("input[type=checkbox]:checked")].map((input) => input.value);
+  const previous = new Set(selectedCodes || selectedMembers());
+  const offset = container.scrollTop;
   clear(container);
-  const friends = state ? state.friends || [] : [];
+  const friends = state?.friends || [];
   if (!friends.length) {
     container.appendChild(el("span", { class: "hint", text: "还没有鱼友，先去「鱼友」添加。" }));
-    return;
   }
   for (const friend of friends) {
     const checkbox = el("input", {
-      type: "checkbox",
-      value: friend.code,
-      checked: previous.includes(friend.code),
+      type: "checkbox", value: friend.code, checked: previous.has(friend.code),
       onchange: () => {
         pondFormDirty = true;
+        filterPondMembers();
       },
     });
-    container.appendChild(
-      el("label", {}, checkbox, el("span", { text: `${friendLabel(friend)}（${friend.code}）` }))
-    );
+    container.appendChild(el("label", {}, checkbox, ui.avatar(friend.code),
+      el("span", { text: friendLabel(friend) }), el("small", { text: friend.code })));
   }
+  filterPondMembers();
+  container.scrollTop = offset;
 }
 
 function resetPondForm() {
@@ -1545,22 +1595,30 @@ function resetPondForm() {
   populatePondMembers([]);
 }
 
-function startEditPond(pond) {
+async function startEditPond(pond) {
+  if (editingPondId === pond.id) return $("pond-name").focus();
+  if (pondFormDirty && !await ui.promptAction("现在切换会丢失还没保存的鱼塘名称和成员选择。", {
+    title: "切换到「" + pond.name + "」？", accept: "放弃并切换", danger: true,
+  })) return;
+  $("pond-search").value = "";
   editingPondId = pond.id;
   pondFormDirty = false;
   $("pond-form-title").textContent = "编辑鱼塘";
   $("pond-cancel-btn").classList.remove("hidden");
   $("pond-name").value = pond.name;
   populatePondMembers(pond.memberCodes || []);
-  $("pond-form").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  $("pond-name").focus();
+  $("pond-form").scrollIntoView({ block: "nearest" });
 }
 
 async function submitPond(event) {
   event.preventDefault();
   const name = $("pond-name").value.trim();
-  const memberCodes = [...$("pond-members").querySelectorAll("input[type=checkbox]:checked")].map((input) => input.value);
+  const memberCodes = selectedMembers();
   if (!name) return toast("请填写鱼塘名称", "error");
   if (!memberCodes.length) return toast("至少选择一位鱼友", "error");
+  if ($("pond-save-btn").disabled) return;
+  $("pond-save-btn").disabled = true;
   try {
     await api("/ponds", {
       method: "POST",
@@ -1571,57 +1629,44 @@ async function submitPond(event) {
     await loadState({ silent: true });
   } catch (error) {
     toast(error.message, "error");
+  } finally {
+    $("pond-save-btn").disabled = false;
   }
 }
 
 function renderPonds() {
   if (!state) return;
-  if (!pondFormDirty) populatePondMembers(editingPondId ? (state.ponds || []).find((p) => p.id === editingPondId)?.memberCodes || [] : null);
-
+  const editing = (state.ponds || []).find((p) => p.id === editingPondId);
+  populatePondMembers(pondFormDirty ? null : editing?.memberCodes);
   const listNode = $("ponds-list");
   clear(listNode);
   const ponds = state.ponds || [];
   if (!ponds.length) {
-    listNode.appendChild(emptyHint("还没有鱼塘。选几位鱼友，建一个一起通信的小塘吧。"));
+    listNode.appendChild(el("div", { class: "card empty-desk" }, ui.sticker("post"),
+      el("strong", { text: "给常联系的鱼友建个塘" }),
+      el("span", { text: "选好成员后，一封信就能寄给大家。" })));
     return;
   }
   for (const pond of ponds) {
-    const memberNames = (pond.members || [])
-      .map((member) => `${labelForCode(member.code, member.name)}（${member.code}）`)
-      .join("、");
-    listNode.appendChild(
-      el(
-        "div",
-        { class: "card" },
-        el(
-          "div",
-          { class: "card-head" },
-          el(
-            "div",
-            {},
-            el("h2", { text: pond.name }),
-            el("div", { class: "meta-line", text: `${pond.members.length} 位成员 · 创建于 ${fmtTime(pond.createdAt)}` })
-          ),
-          el(
-            "div",
-            { class: "item-actions" },
-            el("button", { type: "button", class: "btn small", text: "编辑", onClick: () => startEditPond(pond) }),
-            el("button", {
-              type: "button",
-              class: "btn small danger",
-              text: "删除",
-              onClick: () => deletePond(pond),
-            })
-          )
-        ),
-        el("div", { class: "item-sub", text: `成员：${memberNames || "（无）"}` })
-      )
-    );
+    const members = pond.members || [];
+    listNode.appendChild(el("article", { class: "card pond-card" },
+      el("div", { class: "card-head" },
+        el("div", {}, el("h2", {}, ui.icon("pond"), pond.name),
+          el("div", { class: "meta-line", text: `${members.length} 位成员 · 创建于 ${fmtTime(pond.createdAt)}` })),
+        el("button", { type: "button", class: "btn primary small", disabled: !members.length,
+          onClick: () => openCompose({ toType: "pond", toId: pond.id }) }, ui.icon("feather"), "寄塘信")),
+      el("div", { class: "pond-friends" }, members.map((member) => el("span", { title: member.code },
+        ui.avatar(member.code), labelForCode(member.code, member.name)))),
+      el("div", { class: "item-actions" },
+        el("button", { type: "button", class: "btn ghost small", onClick: () => startEditPond(pond) }, ui.icon("edit"), "编辑"),
+        el("button", { type: "button", class: "btn ghost small danger", onClick: () => deletePond(pond) }, ui.icon("trash"), "删除"))));
   }
 }
 
 async function deletePond(pond) {
-  if (!window.confirm(`确定删除鱼塘「${pond.name}」吗？`)) return;
+  if (!await ui.promptAction("已收发的信件会保留，鱼友关系也不受影响。", {
+    title: "删除「" + pond.name + "」？", accept: "删除鱼塘", danger: true,
+  })) return;
   try {
     await api("/ponds-delete", { method: "POST", body: { id: pond.id } });
     if (editingPondId === pond.id) resetPondForm();
@@ -1629,267 +1674,6 @@ async function deletePond(pond) {
     await loadState({ silent: true });
   } catch (error) {
     toast(error.message, "error");
-  }
-}
-
-/* ---------- 草稿与待确认 ---------- */
-
-function renderDrafts() {
-  if (!state) return;
-  const drafts = state.drafts || [];
-  const pending = drafts.filter((draft) => draft.status === "pending");
-  const history = drafts.filter((draft) => draft.status !== "pending");
-
-  const pendingNode = $("drafts-pending");
-  clear(pendingNode);
-  if (!pending.length) {
-    pendingNode.appendChild(emptyHint("没有等待确认的草稿。"));
-  } else {
-    for (const draft of pending) {
-      pendingNode.appendChild(renderDraftCard(draft));
-    }
-  }
-
-  const historyNode = $("drafts-history");
-  clear(historyNode);
-  if (!history.length) {
-    historyNode.appendChild(emptyHint("还没有已处理的草稿。"));
-  } else {
-    for (const draft of [...history].sort((a, b) => new Date(b.decidedAt || b.sendingAt || b.sentAt || b.createdAt) - new Date(a.decidedAt || a.sendingAt || a.sentAt || a.createdAt))) {
-      const busy = busyDrafts.has(draft.id);
-      const recipientLabel = draft.toType === "friend"
-        ? labelForCode(draft.toId, draft.toName)
-        : draft.toName;
-      historyNode.appendChild(
-        el(
-          "div",
-          { class: "item-card" },
-          el(
-            "div",
-            { class: "item-head" },
-            el(
-              "div",
-              {},
-              el("div", { class: "item-title", text: `寄给 ${recipientLabel}` }),
-              el(
-                "div",
-                { class: "item-sub", text: `${draft.createdBy === "fish" ? "鱼起草" : "主人起草"} · ${fmtTime(draft.decidedAt || draft.sentAt || draft.createdAt)}` }
-              )
-            ),
-            el("span", {
-              class: `badge${draft.status === "sent" ? " ok" : " warn"}`,
-              text:
-                draft.status === "sent"
-                  ? "已寄出"
-                  : draft.status === "sending"
-                    ? "寄出中或结果待核对"
-                    : "已拒绝",
-            })
-          ),
-          draft.status !== "sending"
-            ? el("div", { class: "item-sub", text: bodyPreview(draft.body || "", 120) || "（空信）" })
-            : null,
-          draft.status === "sending"
-            ? el("div", {
-                class: "item-sub",
-                text: "请先到 QQ 邮箱发件箱核对结果。插件不会自动重发；确认后选择下面的恢复操作。",
-              })
-            : null,
-          draft.decisionNote ? el("div", { class: "item-sub", text: `备注：${draft.decisionNote}` }) : null,
-          draft.error ? el("div", { class: "item-sub", text: `错误：${draft.error}` }) : null,
-          draft.status === "sending"
-            ? el(
-                "div",
-                { class: "item-actions" },
-                el("button", {
-                  type: "button",
-                  class: "btn small primary",
-                  text: busy ? "处理中…" : "已核对：标记为已寄出",
-                  disabled: busy,
-                  onClick: () => recoverDraft(draft.id, "sent"),
-                }),
-                el("button", {
-                  type: "button",
-                  class: "btn small",
-                  text: "已核对：未寄出，返回待确认",
-                  disabled: busy,
-                  onClick: () => recoverDraft(draft.id, "pending"),
-                })
-              )
-            : null
-        )
-      );
-    }
-  }
-}
-
-function renderDraftCard(draft) {
-  if (editingDraftId === draft.id) {
-    const bodyInput = el("textarea", { rows: "7", maxlength: "4000" });
-    bodyInput.value = draft.body || "";
-    return el(
-      "div",
-      { class: "item-card" },
-      el("div", { class: "item-title", text: "编辑草稿" }),
-      el("label", { class: "field" }, el("span", { text: "正文" }), bodyInput),
-      el(
-        "div",
-        { class: "item-actions" },
-        el("button", {
-          type: "button",
-          class: "btn small primary",
-          text: "保存",
-          onClick: () => saveDraftEdit(draft.id, bodyInput.value.trim()),
-        }),
-        el("button", {
-          type: "button",
-          class: "btn small",
-          text: "取消",
-          onClick: () => {
-            editingDraftId = null;
-            renderDrafts();
-          },
-        })
-      )
-    );
-  }
-
-  const noteInput = el("input", { type: "text", maxlength: "120", placeholder: "备注（可选）" });
-  const busy = busyDrafts.has(draft.id);
-  const recipientLabel = draft.toType === "friend"
-    ? labelForCode(draft.toId, draft.toName)
-    : draft.toName;
-  return el(
-    "div",
-    { class: "item-card" },
-    el(
-      "div",
-      { class: "item-head" },
-      el(
-        "div",
-        {},
-        el("div", { class: "item-title", text: `寄给 ${recipientLabel}` }),
-        el(
-          "div",
-          { class: "item-sub", text: `${draft.createdBy === "fish" ? "鱼起草" : "主人起草"} · ${fmtTime(draft.createdAt)}` }
-        )
-      ),
-      el("span", { class: "badge", text: busy ? "正在寄出" : "等待确认" })
-    ),
-    draft.privacy?.findings?.length
-      ? el(
-          "div",
-          { class: "privacy-warning" },
-          el("strong", { text: "隐私提醒" }),
-          el("div", {
-            class: "item-sub",
-            text: draft.privacy.findings.map((finding) => finding.message).join(" "),
-          })
-        )
-      : null,
-    draft.decisionNote ? el("div", { class: "item-sub", text: `说明：${draft.decisionNote}` }) : null,
-    draft.error ? el("div", { class: "item-sub", text: `上次寄出失败：${draft.error}` }) : null,
-    el("pre", { class: "draft-body", text: draft.body || "" }),
-    el(
-      "div",
-      { class: "item-actions" },
-      noteInput,
-      el("button", {
-        type: "button",
-        class: "btn small",
-        text: "编辑",
-        disabled: busy,
-        onClick: () => {
-          editingDraftId = draft.id;
-          renderDrafts();
-        },
-      }),
-      el("button", {
-        type: "button",
-        class: "btn small primary",
-        text: busy ? "寄出中…" : "寄出",
-        disabled: busy,
-        onClick: () => decideDraft(draft.id, "approve", noteInput.value.trim()),
-      }),
-      el("button", {
-        type: "button",
-        class: "btn small danger",
-        text: "拒绝",
-        disabled: busy,
-        onClick: () => decideDraft(draft.id, "reject", noteInput.value.trim()),
-      })
-    )
-  );
-}
-
-async function saveDraftEdit(id, body) {
-  if (!body) return toast("正文不能为空", "error");
-  try {
-    await api("/draft", { method: "POST", body: { id, body } });
-    editingDraftId = null;
-    toast("草稿已保存", "ok");
-    await loadState({ silent: true });
-  } catch (error) {
-    toast(error.message, "error");
-  }
-}
-
-async function decideDraft(id, action, note) {
-  if (busyDrafts.has(id)) return;
-  busyDrafts.add(id);
-  renderDrafts();
-  try {
-    const payload = note ? { id, action, note } : { id, action };
-    let data;
-    try {
-      data = await api("/draft-decide", { method: "POST", body: payload });
-    } catch (error) {
-      if (action !== "approve" || !isPrivacyError(error)) throw error;
-      if (!window.confirm(`${error.message}\n\n确认仍然寄出这封草稿吗？`)) {
-        toast("已取消寄出，草稿保持待确认", "info");
-        return;
-      }
-      data = await api("/draft-decide", {
-        method: "POST",
-        body: { ...payload, confirmPrivate: true },
-      });
-    }
-    if (action === "approve") {
-      const sent = Number(data.result?.sent) || 0;
-      const errors = Array.isArray(data.result?.errors) ? data.result.errors : [];
-      toast(errors.length ? `已寄出 ${sent} 封，另有未完成项：${errors[0]}` : `信已寄出（${sent} 封）`, errors.length ? "error" : "ok");
-    } else {
-      toast("草稿已拒绝", "ok");
-    }
-    await loadState({ silent: true });
-  } catch (error) {
-    toast(error.message, "error");
-    await loadState({ silent: true }).catch(() => {});
-  } finally {
-    busyDrafts.delete(id);
-    renderDrafts();
-  }
-}
-
-async function recoverDraft(id, outcome) {
-  if (busyDrafts.has(id)) return;
-  const prompt =
-    outcome === "sent"
-      ? "请确认你已在 QQ 邮箱发件箱找到这封信；寄给鱼塘多位成员时请逐项核对发件记录。标记为“已寄出”不会再次发送。继续吗？"
-      : "请确认这封信没有出现在 QQ 邮箱发件箱；寄给鱼塘多位成员时请确认没有部分投递。返回“待确认”后仍不会自动发送，需要你再次确认。继续吗？";
-  if (!window.confirm(prompt)) return;
-  busyDrafts.add(id);
-  renderDrafts();
-  try {
-    await api("/draft-recover", { method: "POST", body: { id, outcome } });
-    toast(outcome === "sent" ? "已标记为已寄出" : "已恢复到待确认", "ok");
-    await loadState({ silent: true });
-  } catch (error) {
-    toast(error.message, "error");
-    await loadState({ silent: true }).catch(() => {});
-  } finally {
-    busyDrafts.delete(id);
-    renderDrafts();
   }
 }
 
@@ -1935,6 +1719,7 @@ function openReportPanel(code, { letterId } = {}) {
   clearReportPreview();
   $("report-form").reset();
   switchTab("security");
+  showPrivateFacts(false);
   requestAnimationFrame(() => {
     $("report-panel").scrollIntoView({ behavior: "smooth", block: "start" });
   });
@@ -2096,11 +1881,10 @@ async function sendReportBundle() {
   if (!reportPreview) return toast("请先生成举报包预览", "error");
   const recipient = reportPreview.recipient || state.reportRecipient || "1306091445@qq.com";
   const sender = state.settings?.email ? maskEmail(state.settings.email) : "你配置的 QQ 邮箱";
-  if (
-    !window.confirm(
-      `确认把这份已预览的举报包发送到 ${recipient} 吗？\n\n邮件会从 ${sender} 发出，维护者会看到你的发件地址。`
-    )
-  ) return;
+  const preview = reportPreview;
+  if (!await ui.promptAction(`已预览的举报包将从 ${sender} 寄给 ${recipient}，维护者会看到你的发件地址。`, {
+    title: "确定发送举报包？", accept: "发送举报包", danger: true,
+  }) || !reportPreview || reportPreview !== preview) return;
   const button = $("report-send-btn");
   button.disabled = true;
   button.textContent = "发送中…";
@@ -2121,6 +1905,12 @@ async function sendReportBundle() {
   }
 }
 
+function showPrivateFacts(visible) {
+  $("memory-private-list").hidden = !visible;
+  $("show-private").textContent = visible ? "收起隔离项" : "显示隔离项";
+  $("show-private").setAttribute("aria-expanded", String(visible));
+}
+
 function renderMemorySection() {
   const memory = state.ownerMemory || {};
   const profileInput = $("memory-profile");
@@ -2135,13 +1925,14 @@ function renderMemorySection() {
     memoryShareFriendSignature = friendSignature;
     const previous = select.value;
     clear(select);
-    select.appendChild(el("option", { value: "", text: "所有鱼友" }));
+    select.appendChild(el("option", { value: "", disabled: true, text: "请选择分享范围" }));
+    select.appendChild(el("option", { value: "all", text: "所有鱼友" }));
     for (const friend of friends) {
       select.appendChild(
         el("option", { value: friend.code, text: `${friendLabel(friend)}（${friend.code}）` })
       );
     }
-    select.value = friends.some((friend) => friend.code === previous) ? previous : "";
+    select.value = previous === "all" || friends.some((friend) => friend.code === previous) ? previous : "";
   }
 
   const shareNode = $("memory-share-list");
@@ -2187,6 +1978,9 @@ function renderMemorySection() {
   const privateNode = $("memory-private-list");
   clear(privateNode);
   const privateFacts = memory.privateFacts || [];
+  $("isolated-count").textContent = privateFacts.length + " 条隔离项";
+  $("show-private").hidden = !privateFacts.length;
+  if (!privateFacts.length) showPrivateFacts(false);
   if (!privateFacts.length) {
     privateNode.appendChild(emptyHint("还没有私人事实隔离项。"));
   } else {
@@ -2234,7 +2028,9 @@ async function submitShareFact(event) {
   event.preventDefault();
   const text = $("memory-share-text").value.trim();
   if (!text) return toast("请填写要授权分享的事实", "error");
-  const friendCode = $("memory-share-friend").value;
+  const scope = $("memory-share-friend").value;
+  if (!scope) return toast("请先选择分享范围", "error");
+  const friendCode = scope === "all" ? undefined : scope;
   const rawExpires = $("memory-share-expires").value;
   let expiresAt;
   if (rawExpires) {
@@ -2249,6 +2045,7 @@ async function submitShareFact(event) {
     });
     state = data.state;
     $("memory-share-text").value = "";
+    $("memory-share-friend").value = "";
     $("memory-share-expires").value = "";
     renderAll();
     toast("已添加授权分享", "ok");
@@ -2291,6 +2088,9 @@ async function removeShareFact(id) {
 }
 
 async function removePrivateFact(id) {
+  if (!await ui.promptAction("移除后，这条内容将不再单独触发寄出提醒。", {
+    title: "移除这条隔离项？", accept: "确认移除", danger: true,
+  })) return;
   try {
     const data = await api("/memory-private", {
       method: "POST",
@@ -2442,11 +2242,10 @@ async function previewSanctionImport() {
 async function confirmSanctionImport() {
   if (!sanctionImportPreview) return toast("请先校验并预览名单", "error");
   const version = sanctionImportPreview.preview.version;
-  if (
-    !window.confirm(
-      `确认导入签名名单版本 ${version} 吗？生效的限制会关闭自主寄信，生效的封禁会自动拉黑并移出鱼塘。`
-    )
-  ) return;
+  const preview = sanctionImportPreview;
+  if (!await ui.promptAction("生效的限制会关闭自主寄信。被封禁的鱼友会自动加入黑名单并移出鱼塘。", {
+    title: "导入签名名单版本 " + version + "？", accept: "确认导入", danger: true,
+  }) || sanctionImportPreview !== preview) return;
   const button = $("sanction-import-btn");
   button.disabled = true;
   try {
@@ -2536,6 +2335,25 @@ function renderSecurity() {
 
 /* ---------- 设置 ---------- */
 
+function openAccount() {
+  switchTab("settings");
+  selectSection("settings", "account");
+}
+
+function settingsModified(value = true) {
+  settingsDirty = value;
+  $("settings-dirty").hidden = !value;
+  $("test-connection-btn").textContent = value ? "保存并测试" : "测试连接";
+}
+
+function validateSettings() {
+  const issue = $("settings-form").querySelector("input:invalid, select:invalid, textarea:invalid");
+  if (!issue) return true;
+  selectSection("settings", issue.closest("[data-view]").dataset.view);
+  issue.reportValidity();
+  return false;
+}
+
 function syncOwnerNotifyFields() {
   const afterRounds = $("set-wake-notify-mode").value === "after-rounds";
   $("set-wake-after-rounds").disabled = !afterRounds;
@@ -2549,6 +2367,7 @@ function renderSettings({ force = false } = {}) {
   const authStatus = $("auth-status");
   authStatus.textContent = settings.hasAuthCode ? "已保存" : "未设置";
   authStatus.classList.toggle("missing", !settings.hasAuthCode);
+  $("clear-auth-btn").hidden = !settings.hasAuthCode;
   $("set-auth-code").placeholder = settings.hasAuthCode ? "已保存，留空不修改" : "填写 QQ 邮箱授权码";
 
   const sessionSelect = $("set-wake-session");
@@ -2594,7 +2413,7 @@ function renderSettings({ force = false } = {}) {
   sessionSelect.value = (state.sessions || []).some((session) => session.id === wake.sessionId) ? wake.sessionId : "";
   personaSelect.value = (state.personas || []).some((persona) => persona.id === wake.personaId) ? wake.personaId : "";
 
-  settingsDirty = false;
+  settingsModified(false);
 }
 
 function settingsPayload() {
@@ -2673,73 +2492,71 @@ function settingsPayload() {
 
 async function persistSettings() {
   const data = await api("/settings", { method: "POST", body: settingsPayload() });
-  state = data.state;
-  settingsDirty = false;
-  renderAll({ forceSettings: true });
-  return data;
+  settingsModified(false);
+  applyState(data.state);
+}
+
+async function withSettingsLock(operation) {
+  const form = $("settings-form");
+  if (form.inert) return;
+  form.inert = true;
+  form.setAttribute("aria-busy", "true");
+  try {
+    await operation();
+  } catch (error) {
+    toast(error.message, "error");
+  } finally {
+    form.inert = false;
+    form.removeAttribute("aria-busy");
+    settingsModified(settingsDirty);
+  }
 }
 
 async function saveSettings(event) {
   event.preventDefault();
-  const button = $("settings-save-btn");
-  button.disabled = true;
-  try {
+  if (!validateSettings()) return;
+  await withSettingsLock(async () => {
     await persistSettings();
     toast("设置已保存", "ok");
-  } catch (error) {
-    toast(error.message, "error");
-  } finally {
-    button.disabled = false;
-  }
+  });
 }
 
 async function testConnection() {
-  const button = $("test-connection-btn");
-  button.disabled = true;
-  button.textContent = "测试中…";
-  try {
+  if (!validateSettings()) return;
+  await withSettingsLock(async () => {
     if (settingsDirty || !state?.configured) {
       await persistSettings();
       toast("设置已保存，正在测试连接", "ok");
     }
+    $("test-connection-btn").textContent = "测试中…";
     await api("/test-connection", { method: "POST", body: {} });
-    toast("连接成功：QQ 邮箱 SMTP 与 IMAP 均可登录", "ok");
-  } catch (error) {
-    toast(error.message, "error");
-  } finally {
-    button.disabled = false;
-    button.textContent = "测试连接";
-  }
+    toast("连接成功，QQ 邮箱 SMTP 与 IMAP 均可登录", "ok");
+  });
 }
 
 async function clearAuthCode() {
-  if (!window.confirm("确定清除已保存的 QQ 邮箱授权码吗？清除后将无法收发信。")) return;
-  try {
+  if (!await ui.promptAction("本机保存的授权码会被移除。重新填写前无法收发信。", {
+    title: "清除邮箱授权码？", accept: "清除授权码", danger: true,
+  })) return;
+  await withSettingsLock(async () => {
     const data = await api("/settings", { method: "POST", body: { clearAuthCode: true } });
-    state = data.state;
-    settingsDirty = false;
-    renderAll({ forceSettings: true });
+    $("set-auth-code").value = "";
+    applyState(data.state);
     toast("授权码已清除", "ok");
-  } catch (error) {
-    toast(error.message, "error");
-  }
+  });
 }
 
 async function setAllAutoSend(value) {
-  const message = value
-    ? "确定允许鱼向全部鱼友自主寄出吗？这会重置所有鱼友的单独设置。"
-    : "确定让全部鱼友都需要主人确认吗？这会重置所有鱼友的单独设置。";
-  if (!window.confirm(message)) return;
-  try {
+  if (settingsDirty && !validateSettings()) return;
+  const message = "这会重置所有鱼友的单独设置。" + (settingsDirty ? "其他修改也将一并保存。" : "");
+  if (!await ui.promptAction(message, { title: value ? "允许向全部鱼友自主寄信？" : "全部改为需要你确认？",
+    accept: value ? "全部允许" : "全部需确认", danger: value })) return;
+  await withSettingsLock(async () => {
     if (settingsDirty) await persistSettings();
     const data = await api("/auto-send-all", { method: "POST", body: { value } });
-    state = data.state;
-    settingsDirty = false;
-    renderAll({ forceSettings: true });
+    applyState(data.state);
     toast(value ? "已允许全部自主寄出" : "已全部改为需要确认", "ok");
-  } catch (error) {
-    toast(error.message, "error");
-  }
+  });
 }
 
 function renderAudit() {
@@ -2772,7 +2589,7 @@ function renderAudit() {
 async function pollNow() {
   const button = $("poll-btn");
   button.disabled = true;
-  button.textContent = "收信中…";
+  button.querySelector("span").textContent = "收信中…";
   try {
     const data = await api("/poll", { method: "POST", body: {} });
     if (data.state) state = data.state;
@@ -2782,12 +2599,60 @@ async function pollNow() {
     toast(error.message, "error");
     await loadState({ silent: true });
   } finally {
-    button.disabled = false;
-    button.textContent = "立即收信";
+    button.disabled = !state?.configured || !!state?.status?.polling;
+    button.querySelector("span").textContent = "立即收信";
   }
 }
 
+function openGuide() {
+  if (!state || document.querySelector("dialog[open]")) return;
+  const { inbox, outbox } = state.letters;
+  $("guide-status").textContent = $("status-line").textContent;
+  $("guide-unread").querySelector("strong").textContent = inbox.filter((entry) => !entry.readAt).length;
+  $("guide-starred").querySelector("strong").textContent = [...inbox, ...outbox].filter((entry) => entry.starred).length;
+  $("guide-drafts").querySelector("strong").textContent = state.compositions.length +
+    state.drafts.filter((item) => item.status === "pending" || item.status === "sending").length;
+  $("guide-panel").showModal();
+  $("guide-panel").scrollTop = 0;
+}
+
 function bindEvents() {
+  ui.decorate();
+  if (window.self !== window.top) $("brand-title").textContent = "大肥鱼邮局";
+  $("open-guide").addEventListener("click", openGuide);
+  $("guide-close").addEventListener("click", () => $("guide-panel").close());
+  for (const name of ["unread", "starred", "drafts", "settings"]) {
+    $("guide-" + name).addEventListener("click", () => {
+      $("guide-panel").close();
+      if (name === "settings") return openAccount();
+      if (name === "drafts") return switchTab("drafts");
+      switchTab("mail");
+      mailbox.jumpTo(name);
+    });
+  }
+  window.addEventListener("beforeunload", (event) => {
+    if (!settingsDirty && !pondFormDirty && !memoryProfileDirty && !unsavedRemarks.size && !reviews.dirty()) return;
+    event.preventDefault();
+    event.returnValue = "";
+  });
+  document.querySelectorAll(".tab-panel").forEach((panel) => {
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", "nav-" + panel.dataset.panel);
+  });
+  const tabs = Array.from(document.querySelectorAll(".tab"));
+  document.querySelector(".tabs").addEventListener("keydown", (event) => {
+    const index = tabs.indexOf(event.target);
+    if (index < 0) return;
+    const next = {
+      ArrowLeft: (index - 1 + tabs.length) % tabs.length,
+      ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1,
+    }[event.key];
+    if (typeof next === "number") {
+      event.preventDefault();
+      tabs[next].focus();
+      switchTab(tabs[next].dataset.tab);
+    }
+  });
   document.querySelectorAll(".tab").forEach((button) => {
     button.addEventListener("click", () => switchTab(button.dataset.tab));
   });
@@ -2795,26 +2660,36 @@ function bindEvents() {
   $("copy-code-btn").addEventListener("click", () => copyText(state?.identity?.code, "鱼码已复制"));
   $("copy-card-btn").addEventListener("click", () => copyText(state?.identity?.friendCard, "好友卡已复制，请只发给信任的人"));
   $("poll-btn").addEventListener("click", pollNow);
-  $("go-settings-btn").addEventListener("click", () => switchTab("settings"));
+  $("go-settings-btn").addEventListener("click", openAccount);
 
-  $("view-inbox-btn").addEventListener("click", () => {
-    mailView = "inbox";
-    renderMail();
-  });
-  $("view-outbox-btn").addEventListener("click", () => {
-    mailView = "outbox";
-    renderMail();
-  });
   $("open-compose-btn").addEventListener("click", () => openCompose({}));
-  $("compose-form").addEventListener("submit", submitCompose);
-  $("compose-cancel-btn").addEventListener("click", closeCompose);
-  $("compose-cancel-btn-2").addEventListener("click", closeCompose);
-  $("detail-close-btn").addEventListener("click", closeLetterDetail);
+  $("hit-prev").addEventListener("click", () => showBodyHit(hitIndex - 1, true));
+  $("hit-next").addEventListener("click", () => showBodyHit(hitIndex + 1, true));
+  $("detail-close-btn").addEventListener("click", () => closeLetterDetail());
+  $("detail-prev").addEventListener("click", () => stepLetter(-1));
+  $("detail-next").addEventListener("click", () => stepLetter(1));
+  $("conversation-back").addEventListener("click", closeConversation);
+  $("timeline-query").addEventListener("input", searchTimeline);
+  $("timeline-latest").addEventListener("click", () => {
+    $("timeline-query").value = "";
+    searchTimeline();
+    $("conversation-timeline").scrollTop = $("conversation-timeline").scrollHeight;
+  });
   $("conversation-search").addEventListener("input", (event) => {
     conversationSearch = event.target.value;
     renderConversationList();
   });
 
+  document.querySelectorAll("[data-section]").forEach((button) => {
+    button.addEventListener("click", () => selectSection(button.closest("[data-panel]").dataset.panel, button.dataset.section));
+  });
+  $("friends-query").addEventListener("input", filterFriends);
+  $("copy-own-card").addEventListener("click", () => $("copy-card-btn").click());
+  $("friend-card-input").addEventListener("input", () => {
+    previewedCard = "";
+    friendCardPreview = null;
+    renderFriendPreview();
+  });
   $("preview-card-btn").addEventListener("click", previewFriendCard);
   $("send-friend-request-btn").addEventListener("click", sendFriendRequest);
 
@@ -2835,6 +2710,7 @@ function bindEvents() {
   });
   $("memory-share-form").addEventListener("submit", submitShareFact);
   $("memory-private-form").addEventListener("submit", submitPrivateFact);
+  $("show-private").addEventListener("click", () => showPrivateFacts($("memory-private-list").hidden));
 
   $("sanction-sync-btn").addEventListener("click", syncSanctionsNow);
   $("sanction-auto-sync").addEventListener("change", changeSanctionAutoSync);
@@ -2847,6 +2723,8 @@ function bindEvents() {
   $("sanction-import-btn").addEventListener("click", confirmSanctionImport);
 
   $("pond-form").addEventListener("submit", submitPond);
+  $("pond-search").addEventListener("input", filterPondMembers);
+  $("pond-search").addEventListener("keydown", (event) => { if (event.key === "Enter") event.preventDefault(); });
   $("pond-cancel-btn").addEventListener("click", resetPondForm);
   $("pond-name").addEventListener("input", () => {
     pondFormDirty = true;
@@ -2857,23 +2735,43 @@ function bindEvents() {
   $("clear-auth-btn").addEventListener("click", clearAuthCode);
   $("all-auto-off-btn").addEventListener("click", () => setAllAutoSend(false));
   $("all-auto-on-btn").addEventListener("click", () => setAllAutoSend(true));
-  $("settings-form").addEventListener("input", () => {
-    settingsDirty = true;
-  });
-  $("settings-form").addEventListener("change", () => {
-    settingsDirty = true;
-  });
+  $("settings-form").addEventListener("input", () => settingsModified());
+  $("settings-form").addEventListener("change", () => settingsModified());
   $("set-wake-notify-mode").addEventListener("change", syncOwnerNotifyFields);
 
   document.addEventListener("keydown", (event) => {
+    if (event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;
+    if ((event.key === "?" || (event.key === "/" && event.shiftKey)) && !isEditing() && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      event.preventDefault();
+      openGuide();
+      return;
+    }
+    if (currentTab === "mail" && selectedLetterId && !isEditing() && !event.target.closest(".tabs")) {
+      if (event.key === "ArrowRight") stepLetter(1);
+      if (event.key === "ArrowLeft") stepLetter(-1);
+    }
     if (event.key !== "Escape") return;
-    if (!$("compose-panel").classList.contains("hidden")) closeCompose();
-    else if (!$("letter-detail").classList.contains("hidden")) closeLetterDetail();
-    else if (!$("report-panel").classList.contains("hidden")) closeReportPanel();
+    if (currentTab === "mail" && selectedLetter) closeLetterDetail();
+    else if (currentTab === "conversations" && selectedConversationCode && !isEditing()) closeConversation();
+    else if (currentTab === "security" && !$("report-panel").classList.contains("hidden")) closeReportPanel();
   });
 }
 
-function init() {
+async function init() {
+  ui = await import("./desk.js");
+  const [{ createMailbox }, { createComposer }, { createReviews }] = await Promise.all([
+    import("./mailbox.js"), import("./compose.js"), import("./reviews.js"),
+  ]);
+  reviews = createReviews({ $, el, api, getState: () => state, applyState, refresh: loadState, toast, fmtTime, labelForCode, isPrivacyError });
+  composer = createComposer({ $, el, api, getState: () => state, applyState, refresh: loadState, toast, friendLabel, isPrivacyError, fmtTime });
+  mailbox = createMailbox({
+    $, api, el, toast, getState: () => state, isVisible: () => currentTab === "mail", isEditing,
+    refresh: loadState, stateChanged: mailStateChanged, labelForCode,
+    sanctionBadge: (code) => sanctionInlineBadge(sanctionForPeer(code)),
+    observedLetterTime, compareConversationDescending, fmtTime, fmtClock, fmtDayLabel,
+    openLetter, closeLetter: closeLetterDetail, getSelection: () => selectedLetterId,
+    openCompose, switchTab,
+  });
   bindEvents();
   loadState({ forceSettings: true });
   setInterval(() => {

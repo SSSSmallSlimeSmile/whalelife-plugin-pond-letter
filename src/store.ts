@@ -419,6 +419,10 @@ function normalizeState(raw: unknown): State {
     friends: array(raw.friends),
     ponds: array(raw.ponds),
     letters: array(raw.letters),
+    compositions: array(raw.compositions).filter((item): item is State["compositions"][number] =>
+      isRecord(item) && typeof item.id === "string" && typeof item.body === "string" &&
+      typeof item.updatedAt === "string" && Number.isSafeInteger(item.revision) &&
+      (item.toType === "friend" || item.toType === "pond" || item.toType === "members")),
     drafts: array(raw.drafts),
     friendRequests: array(raw.friendRequests),
     blocked,

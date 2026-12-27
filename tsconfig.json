@@ -12,5 +12,13 @@
       "whalelife": ["./types/whalelife.d.ts"]
     }
   },
-  "include": ["index.ts", "src/**/*.ts", "tests/**/*.ts", "scripts/**/*.ts", "scripts/**/*.mjs", "types/**/*.d.ts"]
+  "include": [
+    "index.ts",
+    "src/**/*.ts",
+    "tests/**/*.ts",
+    "scripts/**/*.ts",
+    "scripts/**/*.mjs",
+    ".github/scripts/**/*.ts",
+    "types/**/*.d.ts"
+  ]
 }

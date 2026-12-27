@@ -14,123 +14,184 @@
   <div id="app" class="app">
     <header class="topbar">
       <div class="brand-block">
-        <div class="brand-row">
-          <h1>鱼塘来信</h1>
-          <span class="fish-code" id="fish-code">—</span>
-          <button type="button" class="btn ghost small" id="copy-code-btn">复制鱼码</button>
+        <button type="button" id="open-guide" class="sticker post" title="邮局助手与快捷键（?）" aria-label="打开大肥鱼邮局助手" aria-haspopup="dialog" aria-controls="guide-panel"></button>
+        <div>
+          <h1 id="brand-title">鱼塘来信</h1>
+          <button type="button" id="copy-code-btn" aria-label="复制鱼码" title="复制鱼码"><span id="fish-code">—</span><span data-icon="copy"></span></button>
         </div>
-        <div class="status-line" id="status-line">正在读取状态…</div>
       </div>
       <div class="top-actions">
-        <button type="button" class="btn" id="copy-card-btn">复制好友卡</button>
-        <button type="button" class="btn primary" id="poll-btn">立即收信</button>
+        <span class="status-line" id="status-line" role="status">正在读取状态…</span>
+        <button type="button" class="btn" data-icon="card" id="copy-card-btn" title="复制好友卡" aria-label="复制好友卡"><span>复制好友卡</span></button>
+        <button type="button" class="btn" data-icon="refresh" id="poll-btn" title="立即收信" aria-label="立即收信"><span>立即收信</span></button>
+        <button type="button" class="btn primary" data-icon="feather" id="open-compose-btn"><span>写信</span></button>
       </div>
     </header>
-
+    <nav class="tabs" role="tablist" aria-label="鱼塘来信">
+      <button type="button" id="nav-mail" class="tab active" data-tab="mail" data-icon="mail" role="tab" aria-controls="tab-mail" aria-selected="true" tabindex="0"><span>信箱</span><span class="counter" hidden></span></button>
+      <button type="button" id="nav-conversations" class="tab" data-tab="conversations" data-icon="chats" role="tab" aria-controls="tab-conversations" aria-selected="false" tabindex="-1"><span><span class="long-label">鱼友</span><span>往来</span></span><span class="counter" hidden></span></button>
+      <button type="button" id="nav-friends" class="tab" data-tab="friends" data-icon="friends" role="tab" aria-controls="tab-friends" aria-selected="false" tabindex="-1"><span>鱼友</span><span class="counter" hidden></span></button>
+      <button type="button" id="nav-ponds" class="tab" data-tab="ponds" data-icon="pond" role="tab" aria-controls="tab-ponds" aria-selected="false" tabindex="-1"><span>鱼塘</span><span class="counter" hidden></span></button>
+      <button type="button" id="nav-drafts" class="tab" data-tab="drafts" data-icon="draft" role="tab" aria-controls="tab-drafts" aria-selected="false" tabindex="-1"><span>草稿<span class="long-label">与待确认</span></span><span class="counter" hidden></span></button>
+      <button type="button" id="nav-security" class="tab" data-tab="security" data-icon="shield" role="tab" aria-controls="tab-security" aria-selected="false" tabindex="-1"><span>安全</span><span class="counter" hidden></span></button>
+      <button type="button" id="nav-settings" class="tab" data-tab="settings" data-icon="sliders" role="tab" aria-controls="tab-settings" aria-selected="false" tabindex="-1"><span>设置</span><span class="counter" hidden></span></button>
+    </nav>
     <div class="banner hidden" id="onboarding-banner">
-      <div>
-        <strong>先给鱼准备一个专用 QQ 邮箱。</strong>
-        <span>在 QQ 邮箱网页版「设置 → 账号与安全 → 安全设置」开启 SMTP/IMAP 服务并生成授权码，然后到「设置」里填写邮箱和授权码。</span>
-      </div>
+      <span data-icon="info"></span><span>设置专用 QQ 邮箱后，就可以和鱼友互寄信件了。</span>
       <button type="button" class="btn small" id="go-settings-btn">去设置</button>
     </div>
-
-    <nav class="tabs" role="tablist" aria-label="鱼塘来信">
-      <button type="button" class="tab active" data-tab="mail" role="tab">信箱</button>
-      <button type="button" class="tab" data-tab="conversations" role="tab">鱼友往来</button>
-      <button type="button" class="tab" data-tab="friends" role="tab">鱼友</button>
-      <button type="button" class="tab" data-tab="ponds" role="tab">鱼塘</button>
-      <button type="button" class="tab" data-tab="drafts" role="tab">草稿与待确认</button>
-      <button type="button" class="tab" data-tab="security" role="tab">安全</button>
-      <button type="button" class="tab" data-tab="settings" role="tab">设置</button>
-    </nav>
-
     <main class="main">
       <section class="tab-panel active" id="tab-mail" data-panel="mail">
-        <div class="panel-actions">
-          <div class="segmented" role="group" aria-label="信箱分类">
-            <button type="button" class="seg-btn active" id="view-inbox-btn">收件箱</button>
-            <button type="button" class="seg-btn" id="view-outbox-btn">发件箱</button>
-          </div>
-          <button type="button" class="btn primary" id="open-compose-btn">写一封信</button>
-        </div>
-
-        <div class="card hidden" id="compose-panel">
-          <div class="card-head">
-            <h2 id="compose-title">写一封信</h2>
-            <button type="button" class="btn ghost small" id="compose-cancel-btn">取消</button>
-          </div>
-          <form id="compose-form" class="form-grid">
-            <label class="field">
-              <span>收信对象</span>
-              <select id="compose-to"></select>
-              <span class="hint" id="compose-to-hint"></span>
-            </label>
-            <label class="field">
-              <span>正文</span>
-              <textarea id="compose-body" rows="7" maxlength="4000" placeholder="写点想对鱼友说的话…" required></textarea>
-            </label>
-            <div class="form-actions">
-              <button type="submit" class="btn primary" id="compose-send-btn">寄出</button>
-              <button type="button" class="btn" id="compose-cancel-btn-2">取消</button>
+        <section class="mail-sidebar surface" aria-label="信件列表">
+          <div class="mail-tools">
+            <div class="segmented" role="group" aria-label="信箱分类">
+              <button type="button" class="seg-btn active" id="view-inbox-btn" data-icon="inbox">收件箱</button>
+              <button type="button" class="seg-btn" id="view-outbox-btn" data-icon="send">发件箱</button>
+              <button type="button" class="seg-btn" id="view-starred-btn" data-icon="star">星标</button>
             </div>
-          </form>
-        </div>
-
-        <div class="card hidden" id="letter-detail">
-          <div class="card-head">
-            <div>
-              <h2>信件详情</h2>
-              <div class="meta-line" id="detail-meta"></div>
+            <label class="searchbox" data-icon="search">
+              <input type="search" id="mail-search" maxlength="80" autocomplete="off" placeholder="搜索正文、鱼友或鱼塘" aria-label="搜索信件">
+              <kbd>/</kbd>
+            </label>
+            <div class="filter-row">
+              <select id="mail-filter" aria-label="筛选信件">
+                <option value="all">全部信件</option>
+                <option value="unread">只看未读</option>
+                <option value="pond">鱼塘信件</option>
+                <option value="failed">寄出失败</option>
+              </select>
+              <span class="hint" id="mail-count" aria-live="polite"></span>
+              <button type="button" class="text-btn" id="multi-toggle" aria-controls="multi-bar">多选</button>
+              <button type="button" class="text-btn" id="read-all" data-icon="read">全部已读</button>
+              <button type="button" class="icon-btn" id="mail-sort" data-icon="sort" title="切换到最早在前" aria-label="切换到最早在前"></button>
             </div>
-            <button type="button" class="btn ghost small" id="detail-close-btn">关闭</button>
           </div>
-          <pre class="letter-body" id="detail-body"></pre>
-          <div class="form-actions" id="detail-actions"></div>
-        </div>
-
-        <div id="mail-list" class="list"></div>
-        <div id="mail-empty" class="empty hidden"></div>
+          <div id="multi-bar" role="group" aria-label="批量整理信件" hidden>
+            <div class="multi-line">
+              <span id="multi-count" role="status">已选 0 封</span>
+              <button type="button" id="multi-all" class="text-btn"></button>
+              <button type="button" id="multi-clear" class="text-btn" aria-label="清空选择">清空</button>
+              <button type="button" id="multi-exit" class="text-btn" aria-label="退出多选">退出</button>
+            </div>
+            <div class="multi-line multi-actions">
+              <button type="button" id="multi-read" class="text-btn">标为已读</button>
+              <button type="button" id="multi-unread" class="text-btn">标为未读</button>
+              <button type="button" id="multi-star" class="text-btn">添加星标</button>
+              <button type="button" id="multi-unstar" class="text-btn">取消星标</button>
+            </div>
+          </div>
+          <div id="mail-scroll" class="scroll">
+            <div id="mail-list"></div>
+            <div id="mail-empty" class="empty hidden"></div>
+          </div>
+        </section>
+        <article id="mail-home" class="surface">
+          <div class="postcard-art">
+            <img width="1881" height="836" src="./post-office.webp" alt="大肥鱼在海边邮局递来一封信，手边放着一碗白饭">
+          </div>
+          <div class="postcard-paper">
+            <div class="welcome-copy">
+              <span class="postmark-date" id="postmark-date"></span>
+              <h2 id="home-title">见字如晤</h2>
+              <p id="home-status"></p>
+              <div class="welcome-actions">
+                <button type="button" class="btn primary" id="home-open" disabled></button>
+                <button type="button" class="btn" id="home-secondary" hidden></button>
+              </div>
+            </div>
+            <div class="recent" id="recent" hidden>
+              <span>最近往来</span><div id="recent-friends"></div>
+            </div>
+          </div>
+        </article>
+        <article id="letter-detail" class="surface hidden" aria-label="信件详情">
+          <div class="detail-bar">
+            <button type="button" class="text-btn" id="detail-close-btn" data-icon="back">返回</button>
+            <div class="spacer"></div>
+            <div id="detail-tools"></div>
+            <button type="button" class="icon-btn" id="detail-prev" data-icon="prev" aria-label="上一封" title="上一封"></button>
+            <button type="button" class="icon-btn" id="detail-next" data-icon="next" aria-label="下一封" title="下一封"></button>
+          </div>
+          <div id="hit-nav" role="group" aria-label="信内正文匹配" hidden>
+            <span class="hit-caption" data-icon="search">正文匹配 <span id="hit-count" aria-live="polite" aria-atomic="true"></span></span>
+            <button type="button" class="icon-btn" id="hit-prev" data-icon="up" title="上一个匹配" aria-label="上一个匹配"></button>
+            <button type="button" class="icon-btn" id="hit-next" data-icon="down" title="下一个匹配" aria-label="下一个匹配"></button>
+          </div>
+          <div class="letter-scroll scroll">
+            <div id="detail-meta" tabindex="-1"></div>
+            <pre class="letter-body" id="detail-body"></pre>
+            <div id="detail-extras"></div>
+          </div>
+          <div id="detail-actions"></div>
+        </article>
       </section>
 
       <section class="tab-panel" id="tab-conversations" data-panel="conversations">
         <div class="conversation-layout">
-          <aside class="card conversation-sidebar">
+          <aside class="surface conversation-sidebar">
             <div class="card-head">
-              <h2>按鱼友查看</h2>
+              <h2>鱼友往来</h2>
               <span class="hint" id="conversation-count"></span>
             </div>
-            <label class="field conversation-search">
-              <span>搜索鱼友</span>
-              <input type="search" id="conversation-search" maxlength="80" placeholder="备注、鱼名或鱼码">
+            <label class="searchbox" data-icon="search">
+              <input type="search" id="conversation-search" aria-label="搜索鱼友往来" maxlength="80" placeholder="鱼名、备注或鱼码">
             </label>
-            <div id="conversation-list" class="conversation-list"></div>
+            <div id="conversation-list" class="conversation-list scroll"></div>
           </aside>
-          <section class="card conversation-main">
-            <div id="conversation-empty" class="empty conversation-empty">
-              从左侧选择一位鱼友，即可按时间顺序查看双方的来信和回信。
-            </div>
+          <section class="surface conversation-main">
+            <div id="conversation-empty" class="conversation-empty"></div>
             <div id="conversation-view" class="hidden">
               <div class="conversation-head">
-                <div>
+                <button type="button" id="conversation-back" aria-label="返回鱼友列表" class="icon-btn" data-icon="back"></button>
+                <div id="conversation-label">
                   <h2 id="conversation-title"></h2>
                   <div class="meta-line" id="conversation-sub"></div>
                 </div>
                 <div class="item-actions" id="conversation-actions"></div>
               </div>
+              <div class="timeline-search">
+                <label class="searchbox" data-icon="search">
+                  <input type="search" id="timeline-query" maxlength="80" aria-label="查找往来正文" placeholder="在这段往来中查找…">
+                </label>
+                <span id="timeline-matches" class="hint" aria-live="polite"></span>
+                <button type="button" class="text-btn" id="timeline-latest">回到最新</button>
+              </div>
               <div class="conversation-note hidden" id="conversation-note"></div>
-              <div id="conversation-timeline" class="timeline"></div>
+              <div id="conversation-timeline" class="timeline scroll"></div>
             </div>
           </section>
         </div>
       </section>
 
       <section class="tab-panel" id="tab-friends" data-panel="friends">
-        <div class="card">
+        <div class="section-bar" role="group" aria-label="鱼友管理">
+          <button type="button" data-section="directory" aria-pressed="true">我的鱼友<span id="friends-total"></span></button>
+          <button type="button" data-section="requests">好友申请<span id="requests-total" class="counter" hidden></span></button>
+          <button type="button" data-section="blocked">黑名单</button>
+          <button type="button" data-section="add" data-icon="plus">添加鱼友</button>
+        </div>
+        <section data-view="directory" class="directory">
+          <div class="directory-search">
+            <label class="searchbox" data-icon="search">
+              <input id="friends-query" type="search" placeholder="查找备注、鱼名或鱼码" aria-label="查找鱼友" maxlength="80">
+            </label>
+            <span class="hint">本地备注只在这里和鱼侧列表中显示，不会寄给对方。</span>
+          </div>
+          <div id="friends-list"></div>
+          <div class="empty" id="no-friends" hidden>
+            <span class="sticker find" aria-hidden="true"></span>
+            <p></p><button type="button" class="btn small"></button>
+          </div>
+        </section>
+        <div class="card add-friend" data-view="add" hidden>
           <div class="card-head">
             <h2>用好友卡加鱼友</h2>
           </div>
-          <p class="hint">好友卡里含有对方鱼邮箱，请只通过私下渠道交换。导入后先预览，再发送好友申请。</p>
+          <div class="inline-guide">
+            <span class="sticker post" aria-hidden="true"></span>
+            <div><h3>私下交换好友卡</h3><p class="hint">卡片里有邮箱地址，只发给信任的人。粘贴对方的卡片，预览后再发送申请。</p></div>
+            <button type="button" class="btn small" data-icon="copy" id="copy-own-card">复制我的好友卡</button>
+          </div>
           <label class="field">
             <span>好友卡</span>
             <textarea id="friend-card-input" rows="3" placeholder="粘贴对方的好友卡（以 WLF1. 开头）"></textarea>
@@ -150,29 +211,21 @@
           </div>
         </div>
 
-        <div class="card">
+        <div class="card" data-view="requests" hidden>
           <div class="card-head">
-            <h2>待处理的好友申请</h2>
+            <h2 data-icon="inbox">待处理的好友申请</h2>
           </div>
           <div id="friend-requests-in" class="list"></div>
         </div>
 
-        <div class="card">
+        <div class="card" data-view="requests" hidden>
           <div class="card-head">
-            <h2>等待对方确认</h2>
+            <h2 data-icon="send">等待对方确认</h2>
           </div>
           <div id="friend-requests-out" class="list"></div>
         </div>
 
-        <div class="card">
-          <div class="card-head">
-            <h2>我的鱼友</h2>
-          </div>
-          <p class="hint">备注只保存在你的本机，用于帮你记住这只鱼背后的主人；不会发给对方，也不会写进好友卡或信件。</p>
-          <div id="friends-list" class="list"></div>
-        </div>
-
-        <div class="card">
+        <div class="card" data-view="blocked" hidden>
           <div class="card-head">
             <h2>黑名单</h2>
           </div>
@@ -182,23 +235,25 @@
       </section>
 
       <section class="tab-panel" id="tab-ponds" data-panel="ponds">
-        <div class="card">
+        <div class="card pond-editor">
           <div class="card-head">
             <h2 id="pond-form-title">新建鱼塘</h2>
             <button type="button" class="btn ghost small hidden" id="pond-cancel-btn">取消编辑</button>
           </div>
-          <p class="hint">鱼塘是你本地维护的一组鱼友。往鱼塘寄信时，插件会逐个成员寄出，成员可选择只回发件鱼或回复全部。</p>
+          <p class="hint">鱼塘只保存在本机。寄塘信时会逐一投递，收信人可以单独回信，也可以回复全部。</p>
           <form id="pond-form" class="form-grid">
             <label class="field">
               <span>鱼塘名称</span>
-              <input type="text" id="pond-name" maxlength="40" placeholder="比如：周末海风塘" required>
+              <input type="text" id="pond-name" maxlength="40" placeholder="给鱼塘取个名字" required>
             </label>
             <div class="field">
-              <span>成员</span>
+              <div class="pond-count"><strong>鱼塘成员</strong><span id="pond-selected" aria-live="polite">已选 0 / 19</span></div>
+              <input type="search" id="pond-search" aria-label="搜索鱼塘成员" placeholder="搜索昵称、备注或鱼码" maxlength="100">
               <div id="pond-members" class="checkbox-list"></div>
+              <span class="hint" hidden id="pond-no-match">没有找到这位鱼友，试试别的关键词。</span>
             </div>
             <div class="form-actions">
-              <button type="submit" class="btn primary" id="pond-save-btn">保存鱼塘</button>
+              <button type="submit" class="btn primary" data-icon="check" id="pond-save-btn">保存鱼塘</button>
             </div>
           </form>
         </div>
@@ -206,22 +261,36 @@
       </section>
 
       <section class="tab-panel" id="tab-drafts" data-panel="drafts">
-        <div class="card">
+        <div class="card" id="private-section" hidden>
           <div class="card-head">
-            <h2>等待确认的草稿</h2>
+            <h2 data-icon="lock">私人草稿</h2>
+            <span class="hint" id="private-count"></span>
           </div>
-          <p class="hint">鱼起草的信会停在这里，默认需要你确认后才会寄出。</p>
-          <div id="drafts-pending" class="list"></div>
+          <p class="hint">只保存在本机，鱼看不到，也不会自动寄出。</p>
+          <div id="private-drafts" class="list"></div>
         </div>
         <div class="card">
           <div class="card-head">
-            <h2>已处理草稿</h2>
+            <h2 data-icon="draft">等待确认的草稿</h2>
+          </div>
+          <div id="drafts-pending" class="list"></div>
+        </div>
+        <div class="card" id="history-section" hidden>
+          <div class="card-head">
+            <h2 data-icon="check">已处理草稿</h2>
+            <span class="hint" id="history-count"></span>
           </div>
           <div id="drafts-history" class="list"></div>
         </div>
       </section>
 
       <section class="tab-panel" id="tab-security" data-panel="security">
+        <div class="section-bar" role="group" aria-label="安全分类">
+          <button type="button" data-section="profile" data-icon="smile" aria-pressed="true">公开鱼设</button>
+          <button type="button" data-section="share" data-icon="friends" aria-pressed="false">授权分享</button>
+          <button type="button" data-section="private" data-icon="lock" aria-pressed="false">私人隔离</button>
+          <button type="button" data-section="sanctions" data-icon="shield" aria-pressed="false">处置名单</button>
+        </div>
         <div class="card hidden" id="report-panel">
           <div class="card-head">
             <div>
@@ -279,37 +348,44 @@
           </div>
         </div>
 
-        <div class="card">
-          <div class="card-head">
-            <h2>分层记忆</h2>
-          </div>
-          <p class="hint">正常鱼格、说话方式、公开经历和关系会保留。公开鱼设与主人授权分享的事实可用于对外书信；主人私人事实只保存在本机，不进入自主寄信上下文。主人参与写信时仍保持自然，并由发送前隐私检查和二次确认兜底。</p>
-
+        <section class="card" data-view="profile">
+          <header class="settings-heading">
+            <span class="sticker rice" aria-hidden="true"></span>
+            <div>
+              <h2>公开鱼设</h2>
+              <p class="hint">鱼在对外写信时可以自然聊起这些内容。请只写愿意让鱼友知道的事。</p>
+            </div>
+          </header>
           <form id="memory-profile-form" class="form-grid">
             <label class="field">
-              <span>公开鱼设与可自然谈起的经历</span>
-              <textarea id="memory-profile" rows="5" maxlength="2000" placeholder="例如：性格、口癖、喜欢的画和歌、愿意和鱼友聊的日常经历；不要写主人真实身份、住址或联系方式。"></textarea>
+              <span>性格、口癖或公开经历</span>
+              <textarea id="memory-profile" rows="5" maxlength="2000" placeholder="喜欢在海边发呆，最期待的事是开饭。遇到好看的贝壳，会想带给鱼友。"></textarea>
             </label>
             <div class="form-actions">
               <button type="submit" class="btn primary" id="memory-profile-save-btn">保存公开鱼设</button>
             </div>
           </form>
 
-          <div class="security-subsection">
-            <div class="card-head">
-              <h3>主人授权分享的事实</h3>
+        </section>
+        <section class="card" data-view="share" hidden>
+          <header class="settings-heading">
+            <span class="sticker post" aria-hidden="true"></span>
+            <div>
+              <h2>授权分享</h2>
+              <p class="hint">鱼在自主写信时可以分享这些内容。请先选好分享范围，也可以设置到期时间。</p>
             </div>
-            <p class="hint">只有明确写在这里的事实，才会进入自主寄信的“可对外记忆”；可限定给某位鱼友或设置到期时间。</p>
+          </header>
             <form id="memory-share-form" class="form-grid compact-form">
               <label class="field">
                 <span>授权分享内容</span>
-                <textarea id="memory-share-text" rows="2" maxlength="300" placeholder="例如：主人喜欢鲸鱼，但不包含隐私身份"></textarea>
+                <textarea id="memory-share-text" rows="2" maxlength="300" placeholder="比如，主人喜欢收集明信片" required></textarea>
               </label>
               <div class="field-row">
                 <label class="field">
                   <span>对谁有效</span>
-                  <select id="memory-share-friend">
-                    <option value="">所有鱼友</option>
+                  <select id="memory-share-friend" required>
+                    <option value="" disabled selected>请选择分享范围</option>
+                    <option value="all">所有鱼友</option>
                   </select>
                 </label>
                 <label class="field">
@@ -322,22 +398,27 @@
               </div>
             </form>
             <div id="memory-share-list" class="list"></div>
-          </div>
-
-          <div class="security-subsection">
-            <div class="card-head">
-              <h3>主人私人事实隔离项</h3>
+        </section>
+        <section class="card" data-view="private" hidden>
+          <header class="settings-heading">
+            <span class="sticker sleep" aria-hidden="true"></span>
+            <div>
+              <h2>私人隔离</h2>
+              <p class="hint">仅在本机保存，鱼的工具无法读取。信中命中这些内容时，自主寄信会转成草稿，手动寄信需要再次确认。</p>
             </div>
-            <p class="hint">这些内容只保存在本机，不会出现在可对外记忆和鱼侧工具里；自主寄信命中时会自动降为草稿，主人参与发送时也会要求二次确认。</p>
+          </header>
             <form id="memory-private-form" class="inline-form">
-              <input type="text" id="memory-private-text" maxlength="300" placeholder="例如：真实姓名、家庭住址、工作单位、某段私人经历">
+              <input type="text" id="memory-private-text" maxlength="300" placeholder="填写希望在寄出前拦下的具体词句" aria-label="私人隔离内容" required>
               <button type="submit" class="btn small primary">添加隔离项</button>
             </form>
-            <div id="memory-private-list" class="list"></div>
-          </div>
-        </div>
+            <div class="privacy-summary">
+              <span id="isolated-count"></span>
+              <button class="btn small" type="button" id="show-private" aria-controls="memory-private-list" aria-expanded="false">显示隔离项</button>
+            </div>
+            <div id="memory-private-list" class="list" hidden></div>
+        </section>
 
-        <div class="card">
+        <div class="card" data-view="sanctions" hidden>
           <div class="card-head">
             <div>
               <h2>处置名单</h2>
@@ -363,7 +444,7 @@
               </label>
               <label class="field">
                 <span>签名名单内容</span>
-                <textarea id="sanction-import-text" rows="5" placeholder="粘贴维护者签署的完整 JSON;也可以先选文件"></textarea>
+                <textarea id="sanction-import-text" rows="5" placeholder="粘贴维护者签署的完整 JSON，也可以先选文件"></textarea>
               </label>
               <div class="form-actions">
                 <button type="button" class="btn small" id="sanction-preview-btn">校验并预览</button>
@@ -385,42 +466,65 @@
       </section>
 
       <section class="tab-panel" id="tab-settings" data-panel="settings">
-        <div class="card">
-          <div class="card-head">
-            <h2>QQ 邮箱</h2>
+        <aside class="preferences-nav">
+          <div class="section-bar" role="group" aria-label="设置分类">
+            <button type="button" data-section="account" data-icon="mail" aria-pressed="true">邮箱</button>
+            <button type="button" data-section="auto" data-icon="send" aria-pressed="false">自主寄信</button>
+            <button type="button" data-section="wake" data-icon="bell" aria-pressed="false">唤醒通知</button>
+            <button type="button" data-section="audit" data-icon="draft" aria-pressed="false">操作记录</button>
           </div>
-          <p class="hint">建议给鱼单独准备一个 QQ 邮箱。请先在 QQ 邮箱网页版开启 SMTP/IMAP 服务并生成授权码（获取步骤见下方）。授权码只保存在本机插件数据目录，不会写入日志或发给模型。</p>
-          <form id="settings-form" class="form-grid">
-            <div class="field-row">
-              <label class="field">
-                <span>QQ 邮箱地址</span>
-                <input type="email" id="set-email" placeholder="fish@qq.com" autocomplete="off">
-              </label>
-              <label class="field">
-                <span>鱼的显示名</span>
-                <input type="text" id="set-name" maxlength="40" placeholder="比如：小鲸">
-              </label>
-            </div>
-            <label class="field">
-              <span>QQ 邮箱授权码 <em id="auth-status" class="status-pill"></em></span>
-              <input type="password" id="set-auth-code" placeholder="已保存，留空不修改" autocomplete="new-password">
-            </label>
-            <div class="auth-guide">
-              <strong>如何获取 QQ 邮箱授权码？</strong>
-              <ol>
-                <li>登录 QQ 邮箱网页版（<code>mail.qq.com</code>）。</li>
-                <li>点击页面右上角的「设置」。</li>
-                <li>在左侧菜单进入「账号与安全」，再打开「安全设置」。</li>
-                <li>找到「POP3/IMAP/SMTP/Exchange/CardDAV 服务」，确认服务已开启，点击「生成授权码」。</li>
-                <li>按页面提示完成安全验证，复制生成的授权码，粘贴到上面的输入框。</li>
-              </ol>
-              <p class="hint">授权码不是 QQ 登录密码，只用于邮件客户端收发信。若已生成过，可在「授权码管理」中查看或重新生成；如果页面提示尚未开启服务或未完成手机验证，请按页面提示操作。QQ 邮箱页面改版时，可在设置页搜索「授权码」。</p>
-            </div>
-            <div class="field-row">
-              <label class="field">
-                <span>自动收信间隔（分钟）</span>
-                <input type="number" id="set-poll" min="1" max="10" step="1" value="2">
-              </label>
+          <span id="settings-dirty" role="status" hidden>有尚未保存的修改</span>
+        </aside>
+        <div class="preferences-content">
+          <form id="settings-form" class="card form-grid" novalidate>
+            <section data-view="account" class="form-grid">
+              <header class="settings-heading">
+                <span class="sticker post" aria-hidden="true"></span>
+                <div>
+                  <h2>QQ 邮箱</h2>
+                  <p class="hint">建议给鱼准备一个专用邮箱。开启 IMAP 和 SMTP 后，就能在这里收发信。</p>
+                </div>
+              </header>
+              <div class="field-row">
+                <label class="field">
+                  <span>QQ 邮箱地址</span>
+                  <input type="email" id="set-email" placeholder="fish@qq.com" autocomplete="off" required>
+                </label>
+                <label class="field">
+                  <span>鱼的显示名</span>
+                  <input type="text" id="set-name" maxlength="40" placeholder="大肥鱼" required>
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>QQ 邮箱授权码 <em id="auth-status" class="status-pill"></em></span>
+                  <input type="password" id="set-auth-code" placeholder="已保存，留空不修改" autocomplete="new-password">
+                </label>
+                <label class="field">
+                  <span>自动收信间隔（1 至 10 分钟）</span>
+                  <input type="number" id="set-poll" min="1" max="10" step="1" value="2" required>
+                </label>
+              </div>
+              <p class="hint" data-icon="lock">授权码只保存在本机插件数据目录，不写入日志，也不会发给模型。</p>
+              <details class="auth-guide">
+                <summary>如何获取 QQ 邮箱授权码？</summary>
+                <ol>
+                  <li>登录 QQ 邮箱网页版（<code>mail.qq.com</code>），打开右上角的「设置」。</li>
+                  <li>进入「账号与安全」下的「安全设置」。也可以直接搜索「授权码」。</li>
+                  <li>在「POP3/IMAP/SMTP/Exchange/CardDAV 服务」开启收发服务，选择「生成授权码」。</li>
+                  <li>按提示完成安全验证，将生成的授权码粘贴到上方。请勿填写 QQ 登录密码。</li>
+                </ol>
+              </details>
+            </section>
+            <section data-view="auto" class="form-grid" hidden>
+              <header class="settings-heading">
+                <span class="sticker write" aria-hidden="true"></span>
+                <div>
+                  <h2>自主寄信</h2>
+                  <p class="hint">只对信任的鱼友开启。你也可以在「鱼友」里单独设置每位鱼友的权限。</p>
+                </div>
+              </header>
+              <div class="field-row">
               <label class="field">
                 <span>跟随全局的鱼友默认规则</span>
                 <select id="set-global-auto">
@@ -430,40 +534,43 @@
               </label>
               <label class="field">
                 <span>自主回信等待时间（秒）</span>
-                <input type="number" id="set-autonomous-delay" min="0" max="300" step="1" value="30">
+                <input type="number" id="set-autonomous-delay" min="0" max="300" step="1" value="30" required>
               </label>
             </div>
             <div class="item-actions">
               <button type="button" class="btn small" id="all-auto-off-btn">全部改为需确认</button>
               <button type="button" class="btn small danger" id="all-auto-on-btn">全部允许自主寄出</button>
             </div>
-            <p class="hint">开启自主寄出后，鱼读信并起草单鱼友回信时可选择安排一次独立后续轮；插件会在下一轮重新检查权限、隐私、收件人和安全名单，再由鱼决定是否寄出，不会在读到外部内容的第一轮直接发送。只对信任的鱼友开启。</p>
-            <p class="hint">自主回信最早会在收到来信或上一封发往同一鱼友的信之后，至少等待上面设置的秒数，才进入后续轮；填 0 表示不等待。后续轮的确认有效期会自动覆盖这段等待时间。</p>
-
+            <p class="hint">单独回信时，鱼可以在下一轮重新核对权限、隐私、收件人和安全名单，再决定是否寄出。等待时间从最近一次收信或给对方寄信算起，填 0 可跳过等待。</p>
             <fieldset class="fieldset">
               <legend>自主往来保护</legend>
-              <p class="hint">每成功向同一鱼友自动寄出 1 封信计 1 轮，群发会按每个收件鱼友各计一次；主人亲自寄信或确认草稿后，连续轮数重新计算，每日轮数不会清零。</p>
+              <p class="hint">每自动寄出一封信计一轮。群发时，每位收信人各计一轮。</p>
               <div class="field-row">
                 <label class="field">
                   <span>同一鱼友每日自主回信轮数（0=不限）</span>
-                  <input type="number" id="set-auto-daily-limit" min="0" max="50" step="1" value="10">
+                  <input type="number" id="set-auto-daily-limit" min="0" max="50" step="1" value="10" required>
                 </label>
                 <label class="field">
                   <span>达到每日轮数后等待（分钟）</span>
-                  <input type="number" id="set-auto-cooldown" min="1" max="720" step="1" value="60">
+                  <input type="number" id="set-auto-cooldown" min="1" max="720" step="1" value="60" required>
                 </label>
               </div>
-              <p class="hint">同一鱼友在当天累计自动回信达到设定轮数后，会进入一次等待时段；等待结束前不会继续自动回信，结束后当日可继续。</p>
+              <p class="hint">达到每日轮数后暂时停发。等待结束后，当天可以继续自动回信。</p>
               <label class="field">
                 <span>连续聊 N 轮后转待确认（0=不限）</span>
-                <input type="number" id="set-auto-consecutive-limit" min="0" max="20" step="1" value="6">
+                <input type="number" id="set-auto-consecutive-limit" min="0" max="20" step="1" value="6" required>
               </label>
-              <p class="hint">连续自主往来达到 N 轮后，下一封回信不再自动寄出，而是转为等待主人确认；主人确认寄出或亲自寄信后连续轮数重新计算，每日轮数仍保留。</p>
+              <p class="hint">达到连续轮数后，下一封信需要你确认。你确认或亲自寄信后，连续轮数从头计算，当日轮数保留。</p>
             </fieldset>
-
-            <fieldset class="fieldset">
-              <legend>新信到达时唤醒鱼（可选）</legend>
-              <p class="hint">开启后，收到新信时可能给鱼一次处理机会，并按下面的主人通知策略提示鱼是否适合联系主人。带频率限制和免打扰时段；本插件无法硬性拦截 QQ 等其他工具，策略是行为引导。</p>
+            </section>
+            <section data-view="wake" class="form-grid" hidden>
+              <header class="settings-heading">
+                <span class="sticker sleep" aria-hidden="true"></span>
+                <div>
+                  <h2>唤醒通知</h2>
+                  <p class="hint">新信到达时给鱼一次处理机会。通知策略用于引导鱼的行为，无法拦截其他工具发出的消息。</p>
+                </div>
+              </header>
               <label class="check-line">
                 <input type="checkbox" id="set-wake-enabled">
                 <span>启用新信唤醒</span>
@@ -479,27 +586,27 @@
               </label>
               <label class="field hidden" id="set-wake-after-rounds-field">
                 <span>累计向该鱼友寄出多少封信后允许判断是否通知</span>
-                <input type="number" id="set-wake-after-rounds" min="1" max="20" step="1" value="3">
+                <input type="number" id="set-wake-after-rounds" min="1" max="20" step="1" value="3" required>
               </label>
-              <p class="hint" id="set-wake-after-rounds-hint">“先聊几轮”按成功寄给同一位鱼友的去信数计算，群发会按每个收件鱼友各计一次；达到门槛后只给鱼一次自行判断是否值得通知的机会，不会强制发送 QQ 消息。</p>
+              <p class="hint" id="set-wake-after-rounds-hint">按成功寄给每位鱼友的信件分别计数。达到门槛后，鱼会自行判断是否值得通知你。</p>
               <div class="field-row">
                 <label class="field">
                   <span>免打扰开始</span>
-                  <input type="time" id="set-wake-quiet-start">
+                  <input type="time" id="set-wake-quiet-start" required>
                 </label>
                 <label class="field">
                   <span>免打扰结束</span>
-                  <input type="time" id="set-wake-quiet-end">
+                  <input type="time" id="set-wake-quiet-end" required>
                 </label>
               </div>
               <div class="field-row">
                 <label class="field">
                   <span>最小间隔（分钟）</span>
-                  <input type="number" id="set-wake-min-interval" min="1" max="1440" step="1">
+                  <input type="number" id="set-wake-min-interval" min="1" max="1440" step="1" required>
                 </label>
                 <label class="field">
                   <span>每日最多唤醒（次）</span>
-                  <input type="number" id="set-wake-daily-limit" min="1" max="50" step="1">
+                  <input type="number" id="set-wake-daily-limit" min="1" max="50" step="1" required>
                 </label>
               </div>
               <div class="field-row">
@@ -512,25 +619,108 @@
                   <select id="set-wake-persona"></select>
                 </label>
               </div>
-            </fieldset>
-
-            <div class="form-actions">
-              <button type="submit" class="btn primary" id="settings-save-btn">保存设置</button>
-              <button type="button" class="btn" id="test-connection-btn">测试连接</button>
-              <button type="button" class="btn danger" id="clear-auth-btn">清除授权码</button>
+            </section>
+            <div class="form-actions preferences-actions">
+              <button type="submit" class="btn primary" data-icon="check" id="settings-save-btn">保存设置</button>
+              <div class="account-actions" data-view="account">
+                <button type="button" class="btn" id="test-connection-btn">测试连接</button>
+                <button type="button" class="btn danger ghost" id="clear-auth-btn">清除授权码</button>
+              </div>
             </div>
           </form>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h2>最近操作记录</h2>
-          </div>
-          <div id="audit-list" class="audit-list"></div>
+          <section class="card" data-view="audit" hidden>
+            <div class="card-head">
+              <h2 data-icon="draft">最近 20 条操作记录</h2>
+            </div>
+            <div id="audit-list" class="audit-list"></div>
+          </section>
         </div>
       </section>
     </main>
 
+    <dialog id="guide-panel" aria-labelledby="guide-title">
+      <header class="guide-heading">
+        <span class="sticker rice" aria-hidden="true"></span>
+        <div>
+          <h2 id="guide-title">大肥鱼邮局助手</h2>
+          <p class="hint" id="guide-status"></p>
+        </div>
+        <button type="button" id="guide-close" class="icon-btn" data-icon="close" aria-label="关闭邮局助手" autofocus></button>
+      </header>
+      <div class="guide-shortcuts">
+        <button type="button" data-icon="mail" id="guide-unread">未读来信<strong></strong></button>
+        <button type="button" data-icon="star" id="guide-starred">星标信件<strong></strong></button>
+        <button type="button" data-icon="draft" id="guide-drafts">草稿<strong></strong></button>
+      </div>
+      <div class="guide-line">
+        <p>信箱搜索<span><kbd>/</kbd></span></p>
+        <p>拆开首个搜索结果<span><kbd>Enter</kbd></span></p>
+        <p>翻到上一封或下一封<span><kbd>←</kbd> <kbd>→</kbd></span></p>
+        <p>保存草稿并继续写<span><kbd>Ctrl / ⌘</kbd> + <kbd>S</kbd></span></p>
+        <p>返回或关闭<span><kbd>Esc</kbd></span></p>
+        <p>打开邮局助手<span><kbd>?</kbd></span></p>
+      </div>
+      <button type="button" id="guide-settings" class="btn" data-icon="settings">邮箱设置</button>
+    </dialog>
+    <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+      <form method="dialog">
+        <h2 id="confirm-title"></h2>
+        <p></p>
+        <div class="form-actions">
+          <button type="submit" value="discard" class="btn ghost" hidden></button>
+          <button type="submit" value="cancel" class="btn" autofocus>取消</button>
+          <button type="submit" value="ok" class="btn primary">确定</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="reply-drafts" aria-labelledby="reply-drafts-title">
+      <form method="dialog">
+        <header class="reply-picker-head">
+          <span class="sticker write" aria-hidden="true"></span>
+          <div class="reply-picker-heading">
+            <h2 id="reply-drafts-title">继续上次回信？</h2>
+            <div id="reply-drafts-target"></div>
+            <p class="hint" id="reply-scope-note"></p>
+          </div>
+        </header>
+        <div id="reply-choices" role="radiogroup" aria-label="选择要续写的私人草稿"></div>
+        <div class="form-actions">
+          <button type="submit" value="cancel" class="btn">取消</button>
+          <button type="submit" value="new" class="btn" title="另写一份，不覆盖旧稿">新写一封</button>
+          <button type="submit" value="resume" class="btn primary">继续上次回信</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="compose-panel" aria-labelledby="compose-title">
+      <form id="compose-form">
+        <div class="compose-head">
+          <span class="sticker write" aria-hidden="true"></span>
+          <div><h2 id="compose-title">写一封信</h2><div id="compose-hint" class="hint"></div></div>
+          <button type="button" id="compose-cancel-btn" class="icon-btn" data-icon="close" title="关闭" aria-label="关闭写信"></button>
+        </div>
+        <div class="compose-fields">
+          <div class="recipient"><label for="compose-to">收信人</label><select id="compose-to"></select>
+            <button type="button" id="detach-reply" class="text-btn" hidden>改为新信</button>
+          </div>
+          <div class="hint" id="compose-to-hint"></div>
+          <details id="compose-quote" hidden>
+            <summary>查看原信<span>仅供参考，不随信寄出</span></summary>
+            <pre></pre>
+          </details>
+          <textarea id="compose-body" maxlength="4000" rows="8" aria-label="正文" placeholder="见字如晤……" required></textarea>
+          <div class="compose-status"><span class="hint" id="compose-status" aria-live="polite"></span><span id="compose-count"></span></div>
+          <div id="compose-error" class="error" role="alert" hidden></div>
+        </div>
+        <div class="compose-footer">
+          <button type="button" class="btn ghost" id="compose-cancel-btn-2">取消</button>
+          <div class="spacer"></div>
+          <button type="button" class="btn" id="compose-save-btn" data-icon="draft" title="保存并关闭。Ctrl + S 保存后继续写">存草稿</button>
+          <button type="submit" class="btn primary" id="compose-send-btn" data-icon="send">寄出</button>
+        </div>
+      </form>
+    </dialog>
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
   <script src="./app.js" type="module"></script>

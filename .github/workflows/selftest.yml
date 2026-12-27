@@ -1,0 +1,153 @@
+# Copyright (c) 2026 Pond Letter contributors.
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+
+name: 手动候选包试装
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 待试装插件版本（例如 0.1.8）
+        required: true
+        type: string
+      asset_url:
+        description: 当前仓库 GitHub Release 附件直链；留空则使用 v<版本> 默认地址
+        required: false
+        default: ""
+        type: string
+      expected_size_bytes:
+        description: 可选的 GitHub Release 期望大小，会与 API 元数据交叉核对
+        required: false
+        default: ""
+        type: string
+      expected_sha256:
+        description: 可选的 GitHub Release 期望 SHA-256，会与 API 元数据交叉核对
+        required: false
+        default: ""
+        type: string
+      run_upgrade:
+        description: 在 Windows 和 Linux x64 验证原地升级
+        required: false
+        default: false
+        type: boolean
+      run_upgrade_arm64:
+        description: 在 Linux ARM64 验证原地升级（需有对应平台的商店旧包）
+        required: false
+        default: false
+        type: boolean
+      old_version:
+        description: 升级测试的旧版本；留空时从公开目录自动选择上一版
+        required: false
+        default: ""
+        type: string
+      whalelife_ref:
+        description: WhaleLife 主仓引用
+        required: false
+        default: v0.1.40
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: selftest-${{ inputs.version }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  selftest:
+    name: 试装（${{ matrix.name }}）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+            platform: linux
+            arch: x64
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+          - name: win32-x64
+            os: windows-latest
+            platform: win32
+            arch: x64
+    steps:
+      - name: 检出插件仓
+        uses: actions/checkout@v4
+
+      - name: 检出 WhaleLife 主仓
+        uses: actions/checkout@v4
+        with:
+          repository: iinukami/whalelife
+          ref: ${{ inputs.whalelife_ref }}
+          path: whalelife
+          fetch-depth: 1
+
+      - name: 准备 Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: whalelife/package-lock.json
+
+      - name: 安装宿主试装依赖
+        working-directory: whalelife
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
+      - name: 下载、校验并试装候选包
+        id: run
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_ASSET_URL: ${{ inputs.asset_url }}
+          INPUT_EXPECTED_SIZE: ${{ inputs.expected_size_bytes }}
+          INPUT_EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+          INPUT_RUN_UPGRADE: ${{ (matrix.arch == 'x64' && inputs.run_upgrade) || (matrix.arch == 'arm64' && inputs.run_upgrade_arm64) }}
+          INPUT_OLD_VERSION: ${{ inputs.old_version }}
+          INPUT_WHALELIFE_REF: ${{ inputs.whalelife_ref }}
+          REPORT_PATH: reports/selftest-${{ matrix.name }}.json
+        run: |
+          set -euo pipefail
+          node .github/scripts/selftest-run.ts \
+            --version "$INPUT_VERSION" \
+            --asset-url "$INPUT_ASSET_URL" \
+            --expected-size-bytes "$INPUT_EXPECTED_SIZE" \
+            --expected-sha256 "$INPUT_EXPECTED_SHA256" \
+            --run-upgrade "$INPUT_RUN_UPGRADE" \
+            --old-version "$INPUT_OLD_VERSION" \
+            --whalelife whalelife \
+            --repository "$GITHUB_REPOSITORY" \
+            --host-ref "$INPUT_WHALELIFE_REF" \
+            --report "$REPORT_PATH"
+
+      - name: 确保生成机器可读报告
+        if: always()
+        shell: bash
+        env:
+          REPORT_PATH: reports/selftest-${{ matrix.name }}.json
+          RUN_OUTCOME: ${{ steps.run.outcome }}
+          INPUT_VERSION: ${{ inputs.version }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          node .github/scripts/ensure-report.ts \
+            --report "$REPORT_PATH" \
+            --outcome "$RUN_OUTCOME" \
+            --kind selftest \
+            --version "$INPUT_VERSION" \
+            --platform "$MATRIX_PLATFORM" \
+            --arch "$MATRIX_ARCH"
+
+      - name: 上传试装报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-report-${{ matrix.name }}-${{ github.run_id }}
+          path: reports/selftest-${{ matrix.name }}.json
+          if-no-files-found: error
+          retention-days: 14

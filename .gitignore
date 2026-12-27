@@ -1,6 +1,9 @@
 node_modules/
 dist/
 release-output/
+release-preview/
+reports/
+store-plan.json
 data/
 *.log
 .DS_Store
