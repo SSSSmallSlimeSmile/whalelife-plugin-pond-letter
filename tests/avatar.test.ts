@@ -316,3 +316,137 @@ test("本机头像值坏了也不卡住握手信：降级为不带头像", () =>
   const ok = buildMailHeaders(meta, "好友申请", "你好", identity.privateKey, avatarOf("png"));
   assert.equal(ok.headers[AVATAR_SIG_HEADER] !== undefined, true);
 });
+
+
+async function friendPair() {
+  const transport = new MemoryTransport();
+  const alice = svc("fish-a@qq.com", transport);
+  const bob = svc("fish-b@qq.com", transport);
+  await alice.service.init();
+  await bob.service.init();
+  await alice.service.updateSettings({ email: "fish-a@qq.com", displayName: "甲", authCode: "x" });
+  await bob.service.updateSettings({ email: "fish-b@qq.com", displayName: "乙", authCode: "x" });
+  await alice.service.updateSettings({ avatar: avatarOf("png") });
+  const bobState = await bob.service.publicState();
+  await alice.service.sendFriendRequest(bobState.identity.friendCard, "认识一下");
+  await bob.service.pollNow();
+  const request = (await bob.service.publicState()).friendRequests[0];
+  await bob.service.acceptFriendRequest(request.id);
+  await alice.service.pollNow();
+  return { transport, alice, bob };
+}
+
+test("头像更新信只允许 avatar-update 这类携带，且绑定类型与编号", () => {
+  const identity = generateIdentity();
+  const meta = makeMeta({ kind: "avatar-update", publicKey: identity.publicKey, fromCode: identity.code, letterId: "letter-uuuu" });
+  const built = buildMailHeaders(meta, "头像更新", "我换了新头像。", identity.privateKey, avatarOf("webp", WEBP_1X1));
+  const parsed = parseLetter({
+    headers: built.headers,
+    subject: built.subject,
+    text: "我换了新头像。",
+    fromEmail: meta.fromEmail,
+    toEmail: meta.toEmail,
+  });
+  assert.equal(parsed.meta.kind, "avatar-update");
+  assert.equal(parsed.avatar, avatarOf("webp", WEBP_1X1));
+  assert.equal(verifyParsedLetter(parsed, identity.publicKey), true);
+  assert.equal(verifyParsedAvatar(parsed, identity.publicKey), true);
+  // an avatar signed for friend-accept cannot be replayed onto an avatar-update with the same letter id
+  const accept = makeMeta({ kind: "friend-accept", publicKey: identity.publicKey, fromCode: identity.code, letterId: "letter-uuuu" });
+  const acceptBuilt = buildMailHeaders(accept, "好友确认", "你好", identity.privateKey, avatarOf("png"));
+  const cross = parseLetter({
+    headers: { ...built.headers, [AVATAR_HEADER]: acceptBuilt.headers[AVATAR_HEADER], [AVATAR_SIG_HEADER]: acceptBuilt.headers[AVATAR_SIG_HEADER] },
+    subject: built.subject,
+    text: "我换了新头像。",
+    fromEmail: meta.fromEmail,
+    toEmail: meta.toEmail,
+  });
+  assert.equal(verifyParsedAvatar(cross, identity.publicKey), false);
+});
+
+test("已成鱼友后可单独发头像更新信，对方更新记录且不产生信件", async () => {
+  const { alice, bob } = await friendPair();
+  const bobBefore = await bob.service.publicState();
+  assert.equal(bobBefore.friends[0].avatar, avatarOf("png"));
+  const inboxBefore = bobBefore.letters.inbox.length;
+  const fresh = avatarOf("webp", WEBP_1X1);
+  await alice.service.updateSettings({ avatar: fresh });
+  const result = await alice.service.sendAvatarUpdate();
+  assert.deepEqual(result, { sent: 1, failed: [] });
+  await bob.service.pollNow();
+  const bobAfter = await bob.service.publicState();
+  assert.equal(bobAfter.friends[0].avatar, fresh);
+  assert.equal(bobAfter.letters.inbox.length, inboxBefore);
+  // 可以反向：乙换头像后也能发给甲
+  await bob.service.updateSettings({ avatar: avatarOf("png", pngOf(2, 2)) });
+  assert.equal((await bob.service.sendAvatarUpdate()).sent, 1);
+  await alice.service.pollNow();
+  assert.equal((await alice.service.publicState()).friends[0].avatar, avatarOf("png", pngOf(2, 2)));
+});
+
+test("陌生人发来的头像更新信被忽略", async () => {
+  const { transport, bob } = await friendPair();
+  const bobState = await bob.service.publicState();
+  const stranger = generateIdentity();
+  const meta: LetterMeta = {
+    v: 1,
+    kind: "avatar-update",
+    letterId: "letter-stranger",
+    fromCode: stranger.code,
+    fromName: "陌生人",
+    fromEmail: "fish-c@qq.com",
+    toEmail: "fish-b@qq.com",
+    toCode: bobState.identity.code,
+    sentAt: new Date().toISOString(),
+    publicKey: stranger.publicKey,
+  };
+  const built = buildMailHeaders(meta, "头像更新", "我换了新头像。", stranger.privateKey, avatarOf("webp", WEBP_1X1));
+  await transport.send(
+    { email: "fish-c@qq.com", authCode: "x" } as never,
+    { fromEmail: meta.fromEmail, fromName: "陌生人", toEmail: meta.toEmail, toName: "乙", subject: built.subject, text: "我换了新头像。", headers: built.headers },
+  );
+  await bob.service.pollNow();
+  const after = await bob.service.publicState();
+  assert.equal(after.friends.length, 1);
+  assert.equal(after.friends[0].avatar, avatarOf("png"));
+});
+
+test("被篡改的头像更新信不覆盖旧头像，重复重放也不回退新头像", async () => {
+  const { transport, alice, bob } = await friendPair();
+  const fresh = avatarOf("webp", WEBP_1X1);
+  await alice.service.updateSettings({ avatar: fresh });
+  await alice.service.sendAvatarUpdate();
+  const box = transport.mailboxes.get("fish-b@qq.com") ?? [];
+  const last = box[box.length - 1];
+  const tampered = JSON.parse(JSON.stringify(last));
+  tampered.headers[AVATAR_HEADER] = avatarOf("png", pngOf(3, 3));
+  box[box.length - 1] = tampered;
+  await bob.service.pollNow();
+  assert.equal((await bob.service.publicState()).friends[0].avatar, avatarOf("png"));
+
+  // 再发一次正常的，然后重放那封旧的（换 messageId 绕过已处理邮件去重）
+  await alice.service.sendAvatarUpdate();
+  await bob.service.pollNow();
+  assert.equal((await bob.service.publicState()).friends[0].avatar, fresh);
+  const good = box[box.length - 1];
+  const replay = JSON.parse(JSON.stringify(good));
+  replay.messageId = "<replay@pond.test>";
+  replay.uid = (box[box.length - 1].uid ?? 0) + 1000;
+  box.push(replay);
+  // 回退场景：把新头像改回旧图再试图用旧信重放
+  await alice.service.updateSettings({ avatar: avatarOf("png", pngOf(2, 2)) });
+  await alice.service.sendAvatarUpdate();
+  await bob.service.pollNow();
+  assert.equal((await bob.service.publicState()).friends[0].avatar, avatarOf("png", pngOf(2, 2)));
+  // 重放旧的 fresh 信，不应把头像改回 fresh
+  box.push(JSON.parse(JSON.stringify(replay)));
+  await bob.service.pollNow();
+  assert.equal((await bob.service.publicState()).friends[0].avatar, avatarOf("png", pngOf(2, 2)));
+});
+
+test("没有头像或鱼友不存在时不发信并报错", async () => {
+  const { alice } = await friendPair();
+  await assert.rejects(() => alice.service.sendAvatarUpdate("wl-nosuchfish1"), /鱼友不存在/);
+  await alice.service.updateSettings({ avatar: null });
+  await assert.rejects(() => alice.service.sendAvatarUpdate(), /还没有头像/);
+});

@@ -167,6 +167,13 @@ export async function registerWeb(ctx: Context, service: PondService): Promise<v
     else throw new Error("未知的好友申请操作");
   });
 
+  api("avatar-update", async (req, res) => {
+    const body = await readJson(req);
+    const code = typeof body.code === "string" && body.code.trim() ? body.code.trim() : undefined;
+    const result = await service.sendAvatarUpdate(code);
+    sendJson(res, 200, { ok: true, sent: result.sent, failed: result.failed, state: await service.ownerState() });
+  });
+
   api("friend", async (req, res) => {
     const body = await readJson(req);
     const code = String(body.code ?? "");

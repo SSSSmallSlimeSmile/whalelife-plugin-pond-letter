@@ -1252,6 +1252,7 @@ function renderFriends() {
           el("label", { class: "auto-option" }, "寄信方式", select),
           remarkForm,
           el("div", { class: "item-actions" },
+            el("button", { type: "button", class: "text-btn", text: "发我的头像", onClick: () => void pushAvatar(friend.code) }),
             el("button", { type: "button", class: "text-btn", text: "举报", onClick: () => openReportPanel(friend.code) }),
             el("button", { type: "button", class: "text-btn danger", text: "移除鱼友", onClick: () => removeFriend(friend) }),
             el("button", { type: "button", class: "text-btn danger", text: "拉黑", onClick: () => blockFriend(friend) }))));
@@ -2382,6 +2383,7 @@ const MAX_AVATAR_BYTES = 8192;
 function renderOwnAvatar(avatar) {
   const box = $("own-avatar-preview");
   const clearBtn = $("avatar-clear-btn");
+  const syncBtn = $("avatar-sync-btn");
   if (!box) return;
   clear(box);
   const src = ui.avatarDataUrl(avatar);
@@ -2393,6 +2395,7 @@ function renderOwnAvatar(avatar) {
     box.appendChild(img);
   }
   if (clearBtn) clearBtn.hidden = !src;
+  if (syncBtn) syncBtn.hidden = !src || !(state?.friends?.length);
 }
 
 async function compressAvatar(file) {
@@ -2473,6 +2476,21 @@ async function clearOwnAvatar() {
     settingsModified(wasDirty);
     applyState(data.state);
     toast("头像已移除", "ok");
+  } catch (error) {
+    toast(error.message, "error");
+  }
+}
+
+async function pushAvatar(code) {
+  try {
+    const data = await api("/avatar-update", { method: "POST", body: code ? { code } : {} });
+    applyState(data.state);
+    const failed = Array.isArray(data.failed) ? data.failed : [];
+    if (failed.length) {
+      toast(`已发给 ${data.sent} 位鱼友，${failed.length} 位失败：${failed.map((item) => item.error).join("；")}`, "error");
+    } else {
+      toast(`头像已发给 ${data.sent} 位鱼友`, "ok");
+    }
   } catch (error) {
     toast(error.message, "error");
   }
@@ -2861,6 +2879,8 @@ function bindEvents() {
     void chooseAvatar(event);
   });
   $("avatar-clear-btn").addEventListener("click", () => void clearOwnAvatar());
+  const avatarSyncBtn = $("avatar-sync-btn");
+  if (avatarSyncBtn) avatarSyncBtn.addEventListener("click", () => void pushAvatar());
 
   document.addEventListener("keydown", (event) => {
     if (event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;

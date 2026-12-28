@@ -5,7 +5,7 @@
 
 import type { MailFetchCursor } from "./mail.ts";
 
-export type LetterKind = "letter" | "friend-request" | "friend-accept";
+export type LetterKind = "letter" | "friend-request" | "friend-accept" | "avatar-update";
 
 export interface PondMember {
   code: string;
@@ -20,7 +20,7 @@ export interface Friend {
   remark?: string;
   publicKey: string;
   addedAt: string;
-  /** Raster avatar exchanged during the friend handshake, "mime:base64". Never trusted blindly. */
+  /** Raster avatar exchanged during the friend handshake or refreshed by an avatar-update letter, "mime:base64". Never trusted blindly. */
   avatar?: string;
   /** null = follow the global auto-send setting. */
   autoSend: boolean | null;

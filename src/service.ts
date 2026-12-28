@@ -2249,6 +2249,7 @@ export class PondService {
       if (meta.kind === "letter") this.ingestLetter(state, parsed, message, newLetters);
       else if (meta.kind === "friend-request") this.ingestFriendRequest(state, parsed, message);
       else if (meta.kind === "friend-accept") this.ingestFriendAccept(state, parsed, message);
+      else if (meta.kind === "avatar-update") this.ingestAvatarUpdate(state, parsed, message);
     } catch {
       state.ignoredUnknown++;
     }
@@ -2433,6 +2434,33 @@ export class PondService {
     this.audit(state, "system", "好友申请已通过", meta.fromCode, meta.fromName);
   }
 
+  /**
+   * An already established friend refreshed their avatar. Only accepted when the letter is
+   * signed by the stored friend key, the avatar signature checks out against that same key,
+   * and the sender is the friend we already know — a stranger cannot push an avatar.
+   */
+  private ingestAvatarUpdate(state: State, parsed: ParsedLetter, message: IncomingMail): void {
+    const meta = parsed.meta;
+    if (!meta.publicKey) return;
+    if (fishCodeFromPublicKey(meta.publicKey) !== meta.fromCode) return;
+    if (!verifyParsedLetter(parsed, meta.publicKey)) return;
+    if (this.isCodeBlocked(state, meta.fromCode, meta.publicKey)) return;
+    if (state.processedLetterIds.includes(this.signedLetterKey(meta))) return;
+    this.markProcessedLetter(state, meta);
+    const friend = state.friends.find(
+      (item) =>
+        lower(item.email) === lower(meta.fromEmail) &&
+        item.code === meta.fromCode &&
+        item.publicKey === meta.publicKey,
+    );
+    if (!friend) return;
+    const avatar = this.verifiedAvatar(parsed, meta.publicKey);
+    if (!avatar) return;
+    if (friend.avatar === avatar) return;
+    friend.avatar = avatar;
+    this.audit(state, "system", "更新鱼友头像", friend.code, friend.name);
+  }
+
   /** Avatar from a parsed letter, only if it validates and its signature matches the sender key. */
   private verifiedAvatar(parsed: ParsedLetter, publicKey: string): string | undefined {
     if (!parsed.avatar) return undefined;
@@ -2507,6 +2535,53 @@ export class PondService {
     };
     const result = await this.transport.send(credentials, mail, this.ctx.signal);
     return { meta, messageId: result.messageId };
+  }
+
+  /**
+   * Push the owner's current avatar to one friend (by fish code) or to every friend.
+   * This is separate from the handshake: no letter is written, no draft is created.
+   * One failing recipient does not stop the rest; returns who got it and who did not.
+   */
+  async sendAvatarUpdate(code?: string): Promise<{ sent: number; failed: { code: string; error: string }[] }> {
+    if (!this.configured) throw new Error("请先完成鱼邮箱设置");
+    const avatar = tryValidateAvatar(this.store.getSettings().avatar);
+    if (!avatar) throw new Error("还没有头像，先上传一个");
+    const state = this.store.getState();
+    const targets = state.friends.filter((friend) => {
+      if (code && friend.code !== code) return false;
+      return !state.blocked.includes(lower(friend.email));
+    });
+    if (code && !targets.length) throw new Error("鱼友不存在");
+    if (!targets.length) throw new Error("还没有可以发送的鱼友");
+    let sent = 0;
+    const failed: { code: string; error: string }[] = [];
+    const delivered: string[] = [];
+    for (const friend of targets) {
+      try {
+        await this.sendMail("avatar-update", {
+          toEmail: friend.email,
+          toName: friend.name,
+          toCode: friend.code,
+          subject: "头像更新",
+          body: "我换了新头像，同步给你。",
+          includePublicKey: true,
+          avatar,
+        });
+        sent++;
+        delivered.push(friend.code);
+      } catch (error) {
+        failed.push({ code: friend.code, error: errorMessage(error) });
+      }
+    }
+    if (delivered.length) {
+      await this.store.mutateState((draft) => {
+        for (const friendCode of delivered) {
+          const friend = draft.friends.find((item) => item.code === friendCode);
+          if (friend) this.audit(draft, "owner", "同步头像", friend.code, friend.name);
+        }
+      });
+    }
+    return { sent, failed };
   }
 
   private async sendAcceptMail(state: State, toEmail: string, toCode: string, toName: string): Promise<void> {

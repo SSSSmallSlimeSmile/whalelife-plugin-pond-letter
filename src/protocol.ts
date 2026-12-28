@@ -23,7 +23,9 @@ export const MAX_SUBJECT_LENGTH = 120;
 export const MAX_BODY_LENGTH = 4000;
 export const MAX_MEMBERS = 20;
 
-const LETTER_KINDS: readonly LetterKind[] = ["letter", "friend-request", "friend-accept"];
+const LETTER_KINDS: readonly LetterKind[] = ["letter", "friend-request", "friend-accept", "avatar-update"];
+// Only these kinds may carry an avatar header; a plain letter or pond letter never does.
+const AVATAR_KINDS: readonly LetterKind[] = ["friend-request", "friend-accept", "avatar-update"];
 const LETTER_ID_PATTERN = /^[A-Za-z0-9._:-]{1,80}$/;
 const SAFE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,80}$/;
 
@@ -52,7 +54,7 @@ export interface ParsedLetter {
   signature: string;
   fromEmail: string;
   toEmail: string;
-  /** Canonical "mime:base64" avatar carried by friend-request / friend-accept, if valid. */
+  /** Canonical "mime:base64" avatar carried by friend-request / friend-accept / avatar-update, if valid. */
   avatar?: string;
   avatarSignature?: string;
 }
