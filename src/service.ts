@@ -207,6 +207,11 @@ function lower(value: string): string {
   return value.trim().toLowerCase();
 }
 
+/** SMTP login/auth failures (535, invalid login, frequency limit) abort a multi-recipient loop. */
+function isMailAuthFailure(message: string): boolean {
+  return /\b535\b|login\s*fail|invalid login|frequency limited|auth(?:entication)? failed|登录失败/i.test(message);
+}
+
 function errorMessage(error: unknown): string {
   if (error instanceof Error && error.message) return error.message.slice(0, 300);
   return String(error).slice(0, 300);
@@ -293,6 +298,7 @@ export class PondService {
   private ownerNotifyRetryTimer: NodeJS.Timeout | undefined;
   private wakeRetryTimer: NodeJS.Timeout | undefined;
   private polling = false;
+  private avatarUpdating = false;
   private sanctionSyncing = false;
   private disposed = false;
   private wakeRunning = false;
@@ -2541,47 +2547,84 @@ export class PondService {
    * Push the owner's current avatar to one friend (by fish code) or to every friend.
    * This is separate from the handshake: no letter is written, no draft is created.
    * One failing recipient does not stop the rest; returns who got it and who did not.
+   * Failure paths: a second call while one is in flight is refused (no double mail),
+   * a login/auth error (535, rate limit) aborts the rest of the loop instead of
+   * hammering the mailbox, and each recipient is re-checked against the live state
+   * right before its letter goes out.
    */
   async sendAvatarUpdate(code?: string): Promise<{ sent: number; failed: { code: string; error: string }[] }> {
     if (!this.configured) throw new Error("请先完成鱼邮箱设置");
+    if (this.avatarUpdating) throw new Error("头像更新正在发送，请稍候再试");
     const avatar = tryValidateAvatar(this.store.getSettings().avatar);
     if (!avatar) throw new Error("还没有头像，先上传一个");
     const state = this.store.getState();
+    const requested = code ? state.friends.find((friend) => friend.code === code) : undefined;
+    if (code && !requested) throw new Error("鱼友不存在");
+    if (requested && !this.canReceiveAvatarUpdate(state, requested)) {
+      throw new Error("该鱼友已被拉黑或处于生效封禁中，不能发送头像更新");
+    }
     const targets = state.friends.filter((friend) => {
       if (code && friend.code !== code) return false;
-      return !state.blocked.includes(lower(friend.email));
+      return this.canReceiveAvatarUpdate(state, friend);
     });
-    if (code && !targets.length) throw new Error("鱼友不存在");
     if (!targets.length) throw new Error("还没有可以发送的鱼友");
+    this.avatarUpdating = true;
     let sent = 0;
     const failed: { code: string; error: string }[] = [];
     const delivered: string[] = [];
-    for (const friend of targets) {
-      try {
-        await this.sendMail("avatar-update", {
-          toEmail: friend.email,
-          toName: friend.name,
-          toCode: friend.code,
-          subject: "头像更新",
-          body: "我换了新头像，同步给你。",
-          includePublicKey: true,
-          avatar,
-        });
-        sent++;
-        delivered.push(friend.code);
-      } catch (error) {
-        failed.push({ code: friend.code, error: errorMessage(error) });
+    try {
+      for (let index = 0; index < targets.length; index++) {
+        const snapshot = targets[index];
+        const liveState = this.store.getState();
+        const friend = liveState.friends.find((item) => item.code === snapshot.code);
+        if (!friend || !this.canReceiveAvatarUpdate(liveState, friend)) {
+          failed.push({ code: snapshot.code, error: "鱼友已移除或被拉黑，未发送" });
+          continue;
+        }
+        try {
+          await this.sendMail("avatar-update", {
+            toEmail: friend.email,
+            toName: friend.name,
+            toCode: friend.code,
+            subject: "头像更新",
+            body: "我换了新头像，同步给你。",
+            includePublicKey: true,
+            avatar,
+          });
+          sent++;
+          delivered.push(friend.code);
+        } catch (error) {
+          const message = errorMessage(error);
+          failed.push({ code: friend.code, error: message });
+          if (isMailAuthFailure(message)) {
+            for (const rest of targets.slice(index + 1)) {
+              failed.push({ code: rest.code, error: "已中止：邮箱登录失败或被限频，未继续发送" });
+            }
+            break;
+          }
+        }
       }
+    } finally {
+      this.avatarUpdating = false;
     }
-    if (delivered.length) {
+    if (delivered.length || failed.length) {
       await this.store.mutateState((draft) => {
         for (const friendCode of delivered) {
           const friend = draft.friends.find((item) => item.code === friendCode);
           if (friend) this.audit(draft, "owner", "同步头像", friend.code, friend.name);
         }
+        for (const item of failed) {
+          this.audit(draft, "owner", "头像更新失败", item.code, item.error);
+        }
       });
     }
     return { sent, failed };
+  }
+
+  /** A friend may receive an avatar update only if still a friend and not blocked/sanctioned. */
+  private canReceiveAvatarUpdate(state: State, friend: Friend): boolean {
+    if (state.blocked.includes(lower(friend.email))) return false;
+    return !this.isCodeBlocked(state, friend.code, friend.publicKey);
   }
 
   private async sendAcceptMail(state: State, toEmail: string, toCode: string, toName: string): Promise<void> {

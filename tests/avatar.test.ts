@@ -450,3 +450,96 @@ test("没有头像或鱼友不存在时不发信并报错", async () => {
   await alice.service.updateSettings({ avatar: null });
   await assert.rejects(() => alice.service.sendAvatarUpdate(), /还没有头像/);
 });
+
+test("头像更新发到一半时再次触发会被拒绝，不会重复发信", async () => {
+  const { alice, transport } = await friendPair();
+  const before = (transport.mailboxes.get("fish-b@qq.com") ?? []).length;
+  transport.sendDelayMs = 30;
+  const first = alice.service.sendAvatarUpdate();
+  await assert.rejects(() => alice.service.sendAvatarUpdate(), /正在发送/);
+  assert.deepEqual(await first, { sent: 1, failed: [] });
+  transport.sendDelayMs = 0;
+  const after = (transport.mailboxes.get("fish-b@qq.com") ?? []).length;
+  assert.equal(after - before, 1);
+});
+
+test("登录失败或限频时中止后续鱼友，不再逐封撞邮箱", async () => {
+  const { transport, alice } = await friendPair();
+  // second friend so there is a recipient after the failing one
+  const carol = svc("fish-c@qq.com", transport);
+  await carol.service.init();
+  await carol.service.updateSettings({ email: "fish-c@qq.com", displayName: "丙", authCode: "x" });
+  const carolState = await carol.service.publicState();
+  await alice.service.sendFriendRequest(carolState.identity.friendCard, "认识一下");
+  await carol.service.pollNow();
+  const req = (await carol.service.publicState()).friendRequests[0];
+  await carol.service.acceptFriendRequest(req.id);
+  await alice.service.pollNow();
+  const friends = (await alice.service.publicState()).friends;
+  assert.equal(friends.length, 2);
+
+  const carolBefore = (transport.mailboxes.get("fish-c@qq.com") ?? []).length;
+  transport.failNextSend = new Error("535 Login fail. login frequency limited");
+  const result = await alice.service.sendAvatarUpdate();
+  assert.equal(result.sent, 0);
+  assert.equal(result.failed.length, 2);
+  assert.match(result.failed[0].error, /535/);
+  assert.match(result.failed[1].error, /中止/);
+  assert.equal((transport.mailboxes.get("fish-c@qq.com") ?? []).length, carolBefore);
+  // 一次失败不该把状态锁死：下一轮还能正常发
+  transport.failNextSend = null;
+  const retry = await alice.service.sendAvatarUpdate();
+  assert.equal(retry.sent, 2);
+  assert.deepEqual(retry.failed, []);
+});
+
+test("被拉黑或封禁的鱼友不收头像更新，指名发也不发", async () => {
+  const { transport, alice, bob } = await friendPair();
+  const bobState = await bob.service.publicState();
+  const bobCode = bobState.identity.code;
+  await alice.service.blockFriend(bobCode);
+  const before = (transport.mailboxes.get("fish-b@qq.com") ?? []).length;
+  await assert.rejects(() => alice.service.sendAvatarUpdate(bobCode), /鱼友不存在|拉黑|封禁/);
+  assert.equal((transport.mailboxes.get("fish-b@qq.com") ?? []).length, before);
+  assert.equal((await alice.service.publicState()).friends.length, 0);
+});
+
+test("网页接口的 code 不是文字时报错，不会被当成群发", async () => {
+  const files = new MemoryFiles();
+  const ctx = fakeContext(files, fakeSessions());
+  const store = new PondStore(ctx);
+  const transport = new MemoryTransport();
+  const service = new PondService(ctx, store, transport, {});
+  await service.init();
+  const routes = new Map<string, (req: any, res: any) => Promise<void>>();
+  ctx.web = {
+    page: (path: string, handler: any) => { routes.set("GET " + path, handler); return () => {}; },
+    api: (path: string, handler: any) => { routes.set("POST " + path, handler); return () => {}; },
+  };
+  const { registerWeb } = await import("../src/web.ts");
+  await registerWeb(ctx, service);
+  const handler = routes.get("POST /plugins/pond-letter/api/avatar-update");
+  assert.ok(handler);
+  const makeRes = () => {
+    const out: any[] = [];
+    const res = {
+      statusCode: 0, headers: {} as Record<string, string>, writableEnded: false,
+      setHeader(k: string, v: string) { this.headers[k] = v; },
+      end(body: string) { this.writableEnded = true; out.push(JSON.parse(body)); },
+    };
+    return { res, out };
+  };
+  const req = (body: unknown) => ({
+    headers: { "content-type": "application/json" },
+    async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)); },
+  });
+  const first = makeRes();
+  await handler(req({ code: 123 }), first.res);
+  assert.equal(first.out[0].ok, false);
+  assert.match(first.out[0].error, /鱼码/);
+  // code 为 null 或缺省才表示群发
+  const second = makeRes();
+  await handler(req({ code: null }), second.res);
+  assert.match(second.out[0].error, /鱼邮箱|鱼友|头像/);
+  service.dispose();
+});

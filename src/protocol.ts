@@ -274,7 +274,7 @@ export function buildMailHeaders(
   if (clean.replyTo) headers[REPLY_HEADER] = clean.replyTo;
   // Avatars only ride on friend handshakes. Anything else is dropped rather than signed.
   // A bad local avatar must never block the handshake letter: degrade to no avatar.
-  if (avatarInput !== undefined && clean.kind !== "letter") {
+  if (avatarInput !== undefined && AVATAR_KINDS.includes(clean.kind)) {
     const avatar = tryValidateAvatar(avatarInput);
     if (avatar) {
       headers[AVATAR_HEADER] = foldHeaderValue(avatar);
@@ -313,7 +313,7 @@ export function parseLetter(input: {
   if (signature.length > 512) throw new Error("信件签名过长");
   let avatar: string | undefined;
   let avatarSignature: string | undefined;
-  if (meta.kind !== "letter") {
+  if (AVATAR_KINDS.includes(meta.kind)) {
     const rawAvatar = extractHeader(headers, AVATAR_HEADER)?.replace(/\s+/g, "");
     const rawAvatarSig = extractHeader(headers, AVATAR_SIG_HEADER)?.replace(/\s+/g, "");
     if (rawAvatar) {

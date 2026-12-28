@@ -169,6 +169,10 @@ export async function registerWeb(ctx: Context, service: PondService): Promise<v
 
   api("avatar-update", async (req, res) => {
     const body = await readJson(req);
+    // A malformed code must not silently widen into "send to every friend".
+    if (body.code !== undefined && body.code !== null && typeof body.code !== "string") {
+      throw new Error("鱼友鱼码格式不正确");
+    }
     const code = typeof body.code === "string" && body.code.trim() ? body.code.trim() : undefined;
     const result = await service.sendAvatarUpdate(code);
     sendJson(res, 200, { ok: true, sent: result.sent, failed: result.failed, state: await service.ownerState() });
