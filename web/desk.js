@@ -88,21 +88,30 @@ export function setAvatars(map) {
   }
 }
 
+function fishNumber(code) {
+  return Array.from(code || "").reduce((n, c) => (31 * n + c.charCodeAt(0)) >>> 0, 0) % 9;
+}
+
 export function avatar(code) {
   const span = document.createElement("span");
   span.setAttribute("aria-hidden", "true");
   const custom = avatars.get(code);
-  if (custom) {
+  const src = custom ? avatarDataUrl(custom) : null;
+  if (src) {
     span.className = "avatar has-image";
     const img = document.createElement("img");
-    img.src = avatarDataUrl(custom);
+    img.src = src;
     img.alt = "";
     img.decoding = "async";
+    // Bytes can pass the header checks yet fail to decode; fall back to the fish color.
+    img.addEventListener("error", () => {
+      span.className = "avatar fish-" + fishNumber(code);
+      img.remove();
+    }, { once: true });
     span.append(img);
     return span;
   }
-  const number = Array.from(code || "").reduce((n, c) => (31 * n + c.charCodeAt(0)) >>> 0, 0) % 9;
-  span.className = "avatar fish-" + number;
+  span.className = "avatar fish-" + fishNumber(code);
   return span;
 }
 

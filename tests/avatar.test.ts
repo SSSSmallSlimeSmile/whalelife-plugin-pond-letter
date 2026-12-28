@@ -295,3 +295,24 @@ test("状态文件里的头像会在加载时重新校验", async () => {
   assert.equal(state.friends[0].avatar, good);
   assert.equal("avatar" in state.friends[1], false);
 });
+
+test("本机头像值坏了也不卡住握手信：降级为不带头像", () => {
+  const identity = generateIdentity();
+  const meta = makeMeta({ publicKey: identity.publicKey, fromCode: identity.code });
+  for (const bad of ["svg:PHN2Zz4=", "png:AAAA", "data:image/png;base64," + PNG_1X1, 123 as unknown as string, ""]) {
+    const built = buildMailHeaders(meta, "好友申请", "你好", identity.privateKey, bad);
+    assert.equal(built.headers[AVATAR_HEADER], undefined, String(bad));
+    assert.equal(built.headers[AVATAR_SIG_HEADER], undefined, String(bad));
+    const parsed = parseLetter({
+      headers: built.headers,
+      subject: built.subject,
+      text: "你好",
+      fromEmail: meta.fromEmail,
+      toEmail: meta.toEmail,
+    });
+    assert.equal(verifyParsedLetter(parsed, identity.publicKey), true, String(bad));
+  }
+  // still carries a valid avatar when it is fine
+  const ok = buildMailHeaders(meta, "好友申请", "你好", identity.privateKey, avatarOf("png"));
+  assert.equal(ok.headers[AVATAR_SIG_HEADER] !== undefined, true);
+});

@@ -5,7 +5,7 @@
 
 import { createHash } from "node:crypto";
 import { FISH_CODE_PATTERN, isValidPublicKey, normalizeEmail, signText, validateFriendName, validateFishCode, verifyText } from "./identity.ts";
-import { validateAvatar } from "./avatar.ts";
+import { tryValidateAvatar, validateAvatar } from "./avatar.ts";
 import type { LetterKind, PondMember } from "./types.ts";
 import { base64url, fromBase64url, hasControlChars, isEmail } from "./util.ts";
 
@@ -271,10 +271,13 @@ export function buildMailHeaders(
   };
   if (clean.replyTo) headers[REPLY_HEADER] = clean.replyTo;
   // Avatars only ride on friend handshakes. Anything else is dropped rather than signed.
+  // A bad local avatar must never block the handshake letter: degrade to no avatar.
   if (avatarInput !== undefined && clean.kind !== "letter") {
-    const avatar = validateAvatar(avatarInput);
-    headers[AVATAR_HEADER] = foldHeaderValue(avatar);
-    headers[AVATAR_SIG_HEADER] = signText(privateKey, avatarSignPayload(clean, avatar));
+    const avatar = tryValidateAvatar(avatarInput);
+    if (avatar) {
+      headers[AVATAR_HEADER] = foldHeaderValue(avatar);
+      headers[AVATAR_SIG_HEADER] = signText(privateKey, avatarSignPayload(clean, avatar));
+    }
   }
   return { headers, subject: cleanSubject ? SUBJECT_PREFIX + cleanSubject : SUBJECT_PREFIX.trimEnd() };
 }

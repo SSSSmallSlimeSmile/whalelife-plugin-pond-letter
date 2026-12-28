@@ -2400,7 +2400,16 @@ async function compressAvatar(file) {
     throw new Error("仅支持 PNG、JPEG 或 WebP 图片");
   }
   if (file.size > 8 * 1024 * 1024) throw new Error("图片太大了，请选 8MB 以内的图片");
-  const bitmap = await createImageBitmap(file);
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    throw new Error("这张图片打不开，换一张试试");
+  }
+  if (!bitmap.width || !bitmap.height) {
+    if (bitmap.close) bitmap.close();
+    throw new Error("这张图片是空的，换一张试试");
+  }
   const scale = Math.min(1, MAX_AVATAR_EDGE / Math.max(bitmap.width, bitmap.height));
   const w = Math.max(1, Math.round(bitmap.width * scale));
   const h = Math.max(1, Math.round(bitmap.height * scale));
@@ -2409,8 +2418,13 @@ async function compressAvatar(file) {
   canvas.height = h;
   const g = canvas.getContext("2d");
   if (!g) throw new Error("浏览器无法处理这张图片");
-  g.drawImage(bitmap, 0, 0, w, h);
-  if (bitmap.close) bitmap.close();
+  try {
+    g.drawImage(bitmap, 0, 0, w, h);
+  } catch {
+    throw new Error("这张图片处理不了，换一张试试");
+  } finally {
+    if (bitmap.close) bitmap.close();
+  }
   const toBlob = (type, quality) => new Promise((resolve) => canvas.toBlob(resolve, type, quality));
   // Prefer WebP for size; fall back to JPEG / PNG for browsers without WebP encoding.
   const attempts = [
