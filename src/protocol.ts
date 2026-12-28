@@ -5,6 +5,7 @@
 
 import { createHash } from "node:crypto";
 import { FISH_CODE_PATTERN, isValidPublicKey, normalizeEmail, signText, validateFriendName, validateFishCode, verifyText } from "./identity.ts";
+import { validateAvatar } from "./avatar.ts";
 import type { LetterKind, PondMember } from "./types.ts";
 import { base64url, fromBase64url, hasControlChars, isEmail } from "./util.ts";
 
@@ -14,6 +15,8 @@ export const META_HEADER = "X-WhaleLife-Meta";
 export const SIG_HEADER = "X-WhaleLife-Sig";
 export const ID_HEADER = "X-WhaleLife-Letter-Id";
 export const REPLY_HEADER = "X-WhaleLife-Reply-To";
+export const AVATAR_HEADER = "X-WhaleLife-Avatar";
+export const AVATAR_SIG_HEADER = "X-WhaleLife-Avatar-Sig";
 export const SUBJECT_PREFIX = "[鱼塘来信] ";
 
 export const MAX_SUBJECT_LENGTH = 120;
@@ -49,6 +52,9 @@ export interface ParsedLetter {
   signature: string;
   fromEmail: string;
   toEmail: string;
+  /** Canonical "mime:base64" avatar carried by friend-request / friend-accept, if valid. */
+  avatar?: string;
+  avatarSignature?: string;
 }
 
 export function extractHeader(headers: Record<string, string | string[] | undefined>, name: string): string | undefined {
@@ -224,11 +230,33 @@ export function letterSignPayload(meta: LetterMeta, subject: string, body: strin
   });
 }
 
+/** Payload covered by the avatar signature; binds the avatar to its sender, kind and the exact letter it rode on. */
+export function avatarSignPayload(meta: LetterMeta, avatar: string): string {
+  return JSON.stringify({
+    v: 1,
+    kind: meta.kind,
+    letterId: meta.letterId,
+    fromCode: meta.fromCode,
+    toCode: meta.toCode ?? "",
+    toEmail: meta.toEmail,
+    avatar,
+  });
+}
+
+/** RFC 5322 header folding (CRLF + space) so long values stay under 78 columns. */
+function foldHeaderValue(value: string, width = 76): string {
+  if (value.length <= width) return value;
+  const parts: string[] = [];
+  for (let i = 0; i < value.length; i += width) parts.push(value.slice(i, i + width));
+  return parts.join("\r\n ");
+}
+
 export function buildMailHeaders(
   meta: LetterMeta,
   subject: string,
   body: string,
   privateKey: string,
+  avatarInput?: string,
 ): { headers: Record<string, string>; subject: string } {
   const clean = validateMeta(meta);
   const cleanSubject = validateLetterSubject(stripSubjectPrefix(subject));
@@ -242,6 +270,12 @@ export function buildMailHeaders(
     [SIG_HEADER]: signature,
   };
   if (clean.replyTo) headers[REPLY_HEADER] = clean.replyTo;
+  // Avatars only ride on friend handshakes. Anything else is dropped rather than signed.
+  if (avatarInput !== undefined && clean.kind !== "letter") {
+    const avatar = validateAvatar(avatarInput);
+    headers[AVATAR_HEADER] = foldHeaderValue(avatar);
+    headers[AVATAR_SIG_HEADER] = signText(privateKey, avatarSignPayload(clean, avatar));
+  }
   return { headers, subject: cleanSubject ? SUBJECT_PREFIX + cleanSubject : SUBJECT_PREFIX.trimEnd() };
 }
 
@@ -272,6 +306,23 @@ export function parseLetter(input: {
   const signature = extractHeader(headers, SIG_HEADER);
   if (!signature) throw new Error("信件缺少签名");
   if (signature.length > 512) throw new Error("信件签名过长");
+  let avatar: string | undefined;
+  let avatarSignature: string | undefined;
+  if (meta.kind !== "letter") {
+    const rawAvatar = extractHeader(headers, AVATAR_HEADER)?.replace(/\s+/g, "");
+    const rawAvatarSig = extractHeader(headers, AVATAR_SIG_HEADER)?.replace(/\s+/g, "");
+    if (rawAvatar) {
+      // A malformed avatar is ignored instead of failing the whole letter: the
+      // friend handshake still has to work for senders that carry a broken image.
+      try {
+        avatar = validateAvatar(rawAvatar);
+        avatarSignature = rawAvatarSig && rawAvatarSig.length <= 512 ? rawAvatarSig : undefined;
+      } catch {
+        avatar = undefined;
+        avatarSignature = undefined;
+      }
+    }
+  }
   return {
     meta,
     subject,
@@ -279,7 +330,23 @@ export function parseLetter(input: {
     signature,
     fromEmail: meta.fromEmail,
     toEmail: meta.toEmail,
+    ...(avatar ? { avatar } : {}),
+    ...(avatarSignature ? { avatarSignature } : {}),
   };
+}
+
+/** True only when the letter carries a well-formed avatar whose signature checks out. */
+export function verifyParsedAvatar(parsed: ParsedLetter, publicKey: string): boolean {
+  if (!parsed.avatar || !parsed.avatarSignature) return false;
+  try {
+    return verifyText(
+      publicKey,
+      avatarSignPayload(parsed.meta, parsed.avatar),
+      parsed.avatarSignature,
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function verifyParsedLetter(parsed: ParsedLetter, publicKey: string): boolean {

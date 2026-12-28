@@ -117,6 +117,8 @@ export async function registerWeb(ctx: Context, service: PondService): Promise<v
       displayName: body.displayName as string | undefined,
       authCode: body.authCode as string | undefined,
       clearAuthCode: body.clearAuthCode === true,
+      avatar:
+        body.avatar === null ? null : typeof body.avatar === "string" ? body.avatar : undefined,
       wake: body.wake as any,
       globalAutoSend: typeof body.globalAutoSend === "boolean" ? body.globalAutoSend : undefined,
       pollIntervalMinutes:

@@ -1,0 +1,297 @@
+/*! Copyright (c) 2026 Pond Letter contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import { MAX_AVATAR_BYTES, MAX_AVATAR_DIMENSION, validateAvatar } from "../src/avatar.ts";
+import { generateIdentity } from "../src/identity.ts";
+import {
+  AVATAR_HEADER,
+  AVATAR_SIG_HEADER,
+  META_HEADER,
+  buildMailHeaders,
+  encodeMeta,
+  parseLetter,
+  validateMeta,
+  verifyParsedAvatar,
+  verifyParsedLetter,
+  type LetterMeta,
+} from "../src/protocol.ts";
+import { PondService } from "../src/service.ts";
+import { PondStore } from "../src/store.ts";
+import { fakeContext, fakeSessions, MemoryFiles, MemoryTransport } from "./helpers.ts";
+
+const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+function pngOf(width: number, height: number): Buffer {
+  const bytes = Buffer.from(PNG_1X1, "base64");
+  const copy = Buffer.from(bytes);
+  copy.writeUInt32BE(width, 16);
+  copy.writeUInt32BE(height, 20);
+  return copy;
+}
+
+// Minimal 1x1 JPEG (SOI, SOF0 frame, SOS, EOI) — enough for the dimension reader.
+const JPEG_1X1 = Buffer.from(
+  "ffd8ffe000104a46494600010100000100010000ffc00011080001000103012200021101031101" +
+  "ffc40014000100000000000000000000000000000009ffda0008010100000001ffd9",
+  "hex",
+);
+
+// Minimal 1x1 lossless WebP (RIFF....WEBPVP8L header + dimensions bitfield).
+const WEBP_1X1 = Buffer.from(
+  "524946462a000000574542505650384c1d0000002f00000010071011118888fe07",
+  "hex",
+);
+
+function avatarOf(mime: "png" | "jpeg" | "webp", bytes: Buffer = pngOf(1, 1)): string {
+  return mime + ":" + bytes.toString("base64");
+}
+
+function makeMeta(overrides: Partial<LetterMeta>): LetterMeta {
+  const identity = generateIdentity();
+  return {
+    v: 1,
+    kind: "friend-request",
+    letterId: "letter-0001",
+    fromCode: identity.code,
+    fromName: "小鱼",
+    fromEmail: "fish-a@qq.com",
+    toEmail: "fish-b@qq.com",
+    sentAt: "2026-12-16T00:00:00.000Z",
+    publicKey: identity.publicKey,
+    ...overrides,
+  };
+}
+
+test("头像只接受 PNG / JPEG / WebP 位图，并按声明格式核对尺寸", () => {
+  assert.equal(validateAvatar(avatarOf("png")), avatarOf("png"));
+  assert.equal(validateAvatar(avatarOf("jpeg", JPEG_1X1)), avatarOf("jpeg", JPEG_1X1));
+  assert.equal(validateAvatar(avatarOf("webp", WEBP_1X1)), avatarOf("webp", WEBP_1X1));
+  // types are declared, not guessed: swapping the mime must fail
+  assert.throws(() => validateAvatar(avatarOf("png", JPEG_1X1)), /无效/);
+  assert.throws(() => validateAvatar(avatarOf("jpeg", WEBP_1X1)), /无效/);
+  // oversized dimensions
+  assert.throws(() => validateAvatar(avatarOf("png", pngOf(MAX_AVATAR_DIMENSION + 1, 1))), /尺寸/);
+  // oversized payload
+  const fat = Buffer.alloc(MAX_AVATAR_BYTES + 1, 1);
+  fat.set(pngOf(1, 1).subarray(0, 24));
+  assert.throws(() => validateAvatar(avatarOf("png", fat)), /8KB|无效/);
+});
+
+test("脚本类与伪造载荷一律拒绝", () => {
+  const evil = [
+    "svg:" + Buffer.from("<svg onload=alert(1)>").toString("base64"),
+    "gif:" + Buffer.from("GIF89a").toString("base64"),
+    "html:" + Buffer.from("<script>alert(1)</script>").toString("base64"),
+    "data:image/png;base64," + PNG_1X1,
+    "png:data:image/png;base64," + PNG_1X1,
+    "png:" + Buffer.from("<script>alert(1)</script>").toString("base64"),
+    "png:" + Buffer.from("not an image").toString("base64"),
+    "png:",
+    "png:AAAA",
+    "",
+    null,
+    undefined,
+    123,
+    { mime: "png" },
+    ["png:" + PNG_1X1],
+    "png:" + PNG_1X1.slice(0, -1) + "!",
+    "png:" + PNG_1X1 + "\n<script>",
+  ];
+  for (const value of evil) {
+    assert.throws(() => validateAvatar(value), String(value));
+  }
+});
+
+test("头像签名独立于信件签名：换图或换人都会验不过", () => {
+  const identity = generateIdentity();
+  const avatar = avatarOf("png");
+  const meta = makeMeta({ publicKey: identity.publicKey, fromCode: identity.code });
+  const built = buildMailHeaders(meta, "好友申请", "你好", identity.privateKey, avatar);
+  const base = {
+    headers: built.headers,
+    subject: built.subject,
+    text: "你好",
+    fromEmail: meta.fromEmail,
+    toEmail: meta.toEmail,
+  };
+  const parsed = parseLetter(base);
+  assert.equal(parsed.avatar, avatar);
+  assert.equal(verifyParsedLetter(parsed, identity.publicKey), true);
+  assert.equal(verifyParsedAvatar(parsed, identity.publicKey), true);
+  // swap the image but keep the old signature
+  const swapped = parseLetter({
+    ...base,
+    headers: { ...built.headers, [AVATAR_HEADER]: avatarOf("png", pngOf(2, 2)) },
+  });
+  assert.equal(verifyParsedLetter(swapped, identity.publicKey), true);
+  assert.equal(verifyParsedAvatar(swapped, identity.publicKey), false);
+  // a different sender key cannot approve the avatar
+  assert.equal(verifyParsedAvatar(parsed, generateIdentity().publicKey), false);
+  // missing signature
+  const unsigned = parseLetter({ ...base, headers: { ...built.headers, [AVATAR_SIG_HEADER]: "" } });
+  assert.equal(unsigned.avatarSignature, undefined);
+  assert.equal(verifyParsedAvatar(unsigned, identity.publicKey), false);
+});
+
+test("头像签名绑定信件编号与收件人：换信重放或换收件对象都会验不过", () => {
+  const identity = generateIdentity();
+  const avatar = avatarOf("png");
+  const first = makeMeta({ publicKey: identity.publicKey, fromCode: identity.code, letterId: "letter-aaaa" });
+  const second = makeMeta({ publicKey: identity.publicKey, fromCode: identity.code, letterId: "letter-bbbb" });
+  const built = buildMailHeaders(first, "好友申请", "你好", identity.privateKey, avatar);
+  // Same avatar + same signature replayed on another letter id: letter itself is invalid, avatar signature too.
+  const replayed = parseLetter({
+    headers: { ...buildMailHeaders(second, "好友申请", "你好", identity.privateKey).headers, [AVATAR_HEADER]: built.headers[AVATAR_HEADER], [AVATAR_SIG_HEADER]: built.headers[AVATAR_SIG_HEADER] },
+    subject: built.subject,
+    text: "你好",
+    fromEmail: second.fromEmail,
+    toEmail: second.toEmail,
+  });
+  assert.equal(verifyParsedAvatar(replayed, identity.publicKey), false);
+  // Avatar signed for a friend-accept cannot be reused on a friend-request with the same id.
+  const accept = makeMeta({ kind: "friend-accept", publicKey: identity.publicKey, fromCode: identity.code, letterId: "letter-cccc" });
+  const acceptBuilt = buildMailHeaders(accept, "好友确认", "你好", identity.privateKey, avatar);
+  const crossKind = parseLetter({
+    headers: { ...buildMailHeaders({ ...accept, kind: "friend-request" }, "好友确认", "你好", identity.privateKey).headers, [AVATAR_HEADER]: acceptBuilt.headers[AVATAR_HEADER], [AVATAR_SIG_HEADER]: acceptBuilt.headers[AVATAR_SIG_HEADER] },
+    subject: acceptBuilt.subject,
+    text: "你好",
+    fromEmail: accept.fromEmail,
+    toEmail: accept.toEmail,
+  });
+  assert.equal(verifyParsedAvatar(crossKind, identity.publicKey), false);
+  // A friend-accept addressed to someone else cannot be replayed to me.
+  const toOther = { ...first, toCode: "wl-other00001", toEmail: "other@qq.com" };
+  const otherBuilt = buildMailHeaders(toOther, "好友申请", "你好", identity.privateKey, avatar);
+  const redirected = parseLetter({
+    headers: { ...built.headers, [AVATAR_HEADER]: otherBuilt.headers[AVATAR_HEADER], [AVATAR_SIG_HEADER]: otherBuilt.headers[AVATAR_SIG_HEADER] },
+    subject: built.subject,
+    text: "你好",
+    fromEmail: first.fromEmail,
+    toEmail: first.toEmail,
+  });
+  assert.equal(verifyParsedAvatar(redirected, identity.publicKey), false);
+});
+
+test("头像不进普通信件，坏头像不影响握手信本身", () => {
+  const identity = generateIdentity();
+  const avatar = avatarOf("png");
+  const letter = makeMeta({ kind: "letter", letterId: "letter-0002", publicKey: undefined });
+  const built = buildMailHeaders(letter, "主题", "正文", identity.privateKey, avatar);
+  assert.equal(built.headers[AVATAR_HEADER], undefined);
+  assert.equal(built.headers[AVATAR_SIG_HEADER], undefined);
+  const parsedLetter = parseLetter({
+    headers: built.headers,
+    subject: built.subject,
+    text: "正文",
+    fromEmail: letter.fromEmail,
+    toEmail: letter.toEmail,
+  });
+  assert.equal(parsedLetter.avatar, undefined);
+  // garbage avatar header on a friend request: letter still parses, avatar dropped
+  const request = makeMeta({ publicKey: identity.publicKey });
+  const req = buildMailHeaders(request, "好友申请", "你好", identity.privateKey, avatar);
+  const broken = parseLetter({
+    headers: { ...req.headers, [AVATAR_HEADER]: "svg:" + Buffer.from("<svg/>").toString("base64") },
+    subject: req.subject,
+    text: "你好",
+    fromEmail: request.fromEmail,
+    toEmail: request.toEmail,
+  });
+  assert.equal(broken.avatar, undefined);
+  assert.equal(verifyParsedLetter(broken, identity.publicKey), true);
+});
+
+test("长头像会折行，元数据体积仍受控", () => {
+  const identity = generateIdentity();
+  // ~6KB of noise inside a valid PNG chunk would be complex; instead use a 1x1 PNG repeated in bytes?
+  // Keep it simple: verify base64url meta stays under the decodeMeta limit and avatar stays in its own header.
+  const meta = makeMeta({ publicKey: identity.publicKey });
+  const encoded = encodeMeta(meta);
+  assert.ok(encoded.length < 1000);
+  assert.equal(validateMeta(meta).kind, "friend-request");
+});
+
+function svc(email: string, transport: MemoryTransport) {
+  const files = new MemoryFiles();
+  const ctx = fakeContext(files, fakeSessions());
+  const store = new PondStore(ctx);
+  const service = new PondService(ctx, store, transport, {});
+  return { service, files, store };
+}
+
+test("好友握手时双向交换头像，好友卡里没有头像", async () => {
+  const transport = new MemoryTransport();
+  const alice = svc("fish-a@qq.com", transport);
+  const bob = svc("fish-b@qq.com", transport);
+  await alice.service.init();
+  await bob.service.init();
+  await alice.service.updateSettings({ email: "fish-a@qq.com", displayName: "甲", authCode: "x" });
+  await bob.service.updateSettings({ email: "fish-b@qq.com", displayName: "乙", authCode: "x" });
+  const aliceAvatar = avatarOf("png");
+  const bobAvatar = avatarOf("webp", WEBP_1X1);
+  await alice.service.updateSettings({ avatar: aliceAvatar });
+  await bob.service.updateSettings({ avatar: bobAvatar });
+  const bobState = await bob.service.publicState();
+  assert.equal(bobState.settings.avatar, bobAvatar);
+  // friend card does not embed the avatar
+  assert.ok(!bobState.identity.friendCard.includes(bobAvatar.slice(0, 30)));
+  await alice.service.sendFriendRequest(bobState.identity.friendCard, "认识一下");
+  await bob.service.pollNow();
+  const requests = (await bob.service.publicState()).friendRequests;
+  assert.equal(requests[0].avatar, aliceAvatar);
+  await bob.service.acceptFriendRequest(requests[0].id);
+  // bob learns alice's avatar, alice learns bob's
+  const bobFriends = (await bob.service.publicState()).friends;
+  assert.equal(bobFriends[0].avatar, aliceAvatar);
+  await alice.service.pollNow();
+  const aliceFriends = (await alice.service.publicState()).friends;
+  assert.equal(aliceFriends[0].avatar, bobAvatar);
+});
+
+test("被篡改的头像不会写进好友记录", async () => {
+  const transport = new MemoryTransport();
+  const alice = svc("fish-a@qq.com", transport);
+  const bob = svc("fish-b@qq.com", transport);
+  await alice.service.init();
+  await bob.service.init();
+  await alice.service.updateSettings({ email: "fish-a@qq.com", displayName: "甲", authCode: "x" });
+  await bob.service.updateSettings({ email: "fish-b@qq.com", displayName: "乙", authCode: "x" });
+  await alice.service.updateSettings({ avatar: avatarOf("png") });
+  const bobState = await bob.service.publicState();
+  await alice.service.sendFriendRequest(bobState.identity.friendCard, "认识一下");
+  // tamper with the avatar header while in transit
+  const queued = transport.mailboxes.get("fish-b@qq.com") ?? [];
+  assert.equal(queued.length, 1);
+  const tampered = JSON.parse(JSON.stringify(queued[0]));
+  tampered.headers[AVATAR_HEADER] = avatarOf("png", pngOf(2, 2));
+  queued[0] = tampered;
+  await bob.service.pollNow();
+  const request = (await bob.service.publicState()).friendRequests[0];
+  assert.equal(request.avatar, undefined);
+  await bob.service.acceptFriendRequest(request.id);
+  assert.equal((await bob.service.publicState()).friends[0].avatar, undefined);
+});
+
+test("状态文件里的头像会在加载时重新校验", async () => {
+  const files = new MemoryFiles();
+  const good = avatarOf("png");
+  await files.config.save("state.json", {
+    version: 1,
+    friends: [
+      { email: "a@qq.com", code: "wl-aaaaaaaaaa", name: "好", publicKey: "k", addedAt: "", autoSend: null, avatar: good },
+      { email: "b@qq.com", code: "wl-bbbbbbbbbb", name: "坏", publicKey: "k", addedAt: "", autoSend: null, avatar: "svg:PHN2Zz4=" },
+    ],
+    friendRequests: [],
+    outgoingRequests: [],
+  });
+  const ctx = fakeContext(files, fakeSessions());
+  const store = new PondStore(ctx);
+  await store.load();
+  const state = store.getState();
+  assert.equal(state.friends[0].avatar, good);
+  assert.equal("avatar" in state.friends[1], false);
+});

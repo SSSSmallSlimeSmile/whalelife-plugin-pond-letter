@@ -398,10 +398,24 @@ function renderPanel(forceSettings = false) {
   }
 }
 
+function syncAvatars() {
+  const map = {};
+  const own = state?.identity?.code;
+  if (own && state?.settings?.avatar) map[own] = state.settings.avatar;
+  for (const friend of state?.friends || []) {
+    if (friend.avatar) map[friend.code] = friend.avatar;
+  }
+  for (const request of state?.friendRequests || []) {
+    if (request.avatar && !map[request.code]) map[request.code] = request.avatar;
+  }
+  ui.setAvatars(map);
+}
+
 function renderAll({ forceSettings = false, signature } = {}) {
   if (!state) return;
   stateGeneration++;
   lastRenderedStateSignature = signature || JSON.stringify(state);
+  syncAvatars();
   renderHeader();
   renderOnboarding();
   renderPanel(forceSettings);
@@ -1352,7 +1366,8 @@ function renderRequestList(container, requests, incoming) {
           { class: "item-head" },
           el(
             "div",
-            {},
+            { class: "request-id" },
+            ui.avatar(request.code),
             el(
               "div",
               { class: "item-title" },
@@ -2361,9 +2376,98 @@ function syncOwnerNotifyFields() {
   $("set-wake-after-rounds-hint").classList.toggle("hidden", !afterRounds);
 }
 
+const MAX_AVATAR_EDGE = 128;
+const MAX_AVATAR_BYTES = 8192;
+
+function renderOwnAvatar(avatar) {
+  const box = $("own-avatar-preview");
+  const clearBtn = $("avatar-clear-btn");
+  if (!box) return;
+  clear(box);
+  const src = ui.avatarDataUrl(avatar);
+  box.classList.toggle("has-image", !!src);
+  if (src) {
+    const img = document.createElement("img");
+    img.src = src;
+    img.alt = "";
+    box.appendChild(img);
+  }
+  if (clearBtn) clearBtn.hidden = !src;
+}
+
+async function compressAvatar(file) {
+  if (!file || !/^image\/(png|jpeg|webp)$/.test(file.type)) {
+    throw new Error("仅支持 PNG、JPEG 或 WebP 图片");
+  }
+  if (file.size > 8 * 1024 * 1024) throw new Error("图片太大了，请选 8MB 以内的图片");
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, MAX_AVATAR_EDGE / Math.max(bitmap.width, bitmap.height));
+  const w = Math.max(1, Math.round(bitmap.width * scale));
+  const h = Math.max(1, Math.round(bitmap.height * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const g = canvas.getContext("2d");
+  if (!g) throw new Error("浏览器无法处理这张图片");
+  g.drawImage(bitmap, 0, 0, w, h);
+  if (bitmap.close) bitmap.close();
+  const toBlob = (type, quality) => new Promise((resolve) => canvas.toBlob(resolve, type, quality));
+  // Prefer WebP for size; fall back to JPEG / PNG for browsers without WebP encoding.
+  const attempts = [
+    ["image/webp", [0.85, 0.7, 0.55, 0.4]],
+    ["image/jpeg", [0.85, 0.7, 0.55]],
+    ["image/png", [undefined]],
+  ];
+  for (const [type, qualities] of attempts) {
+    for (const quality of qualities) {
+      const blob = await toBlob(type, quality);
+      if (!blob || !blob.size) continue;
+      if (blob.size <= MAX_AVATAR_BYTES) {
+        const mime = type === "image/webp" ? "webp" : type === "image/jpeg" ? "jpeg" : "png";
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        let binary = "";
+        for (const byte of bytes) binary += String.fromCharCode(byte);
+        return mime + ":" + btoa(binary);
+      }
+    }
+  }
+  throw new Error("图片压缩后仍超过 8KB，请换一张更简单的图");
+}
+
+async function chooseAvatar(event) {
+  const input = event.target;
+  const file = input.files && input.files[0];
+  input.value = "";
+  if (!file) return;
+  const wasDirty = settingsDirty;
+  try {
+    const avatar = await compressAvatar(file);
+    const data = await api("/settings", { method: "POST", body: { avatar } });
+    settingsModified(wasDirty);
+    applyState(data.state);
+    toast("头像已保存", "ok");
+  } catch (error) {
+    settingsModified(wasDirty);
+    toast(error.message, "error");
+  }
+}
+
+async function clearOwnAvatar() {
+  const wasDirty = settingsDirty;
+  try {
+    const data = await api("/settings", { method: "POST", body: { avatar: null } });
+    settingsModified(wasDirty);
+    applyState(data.state);
+    toast("头像已移除", "ok");
+  } catch (error) {
+    toast(error.message, "error");
+  }
+}
+
 function renderSettings({ force = false } = {}) {
   if (!state) return;
   const settings = state.settings;
+  renderOwnAvatar(settings.avatar || "");
   const authStatus = $("auth-status");
   authStatus.textContent = settings.hasAuthCode ? "已保存" : "未设置";
   authStatus.classList.toggle("missing", !settings.hasAuthCode);
@@ -2738,6 +2842,11 @@ function bindEvents() {
   $("settings-form").addEventListener("input", () => settingsModified());
   $("settings-form").addEventListener("change", () => settingsModified());
   $("set-wake-notify-mode").addEventListener("change", syncOwnerNotifyFields);
+  $("avatar-file").addEventListener("change", (event) => {
+    event.stopPropagation();
+    void chooseAvatar(event);
+  });
+  $("avatar-clear-btn").addEventListener("click", () => void clearOwnAvatar());
 
   document.addEventListener("keydown", (event) => {
     if (event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;

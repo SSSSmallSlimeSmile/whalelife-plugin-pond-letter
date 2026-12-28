@@ -55,11 +55,54 @@ export function icon(name) {
   return svg;
 }
 
+// Avatars exchanged during the friend handshake are raster images only. Re-check the
+// shape here as defense in depth: the page must never turn untrusted text into a URL.
+const AVATAR_PATTERN = /^(png|jpeg|webp):([A-Za-z0-9+/]+={0,2})$/;
+const AVATAR_MIMES = { png: "image/png", jpeg: "image/jpeg", webp: "image/webp" };
+const MAX_AVATAR_DATA_URL = 5 + 10924;
+let avatars = new Map();
+
+export function isSafeAvatar(value) {
+  if (typeof value !== "string" || value.length > MAX_AVATAR_DATA_URL) return false;
+  const match = AVATAR_PATTERN.exec(value);
+  if (!match || match[2].length % 4 !== 0) return false;
+  try {
+    if (atob(match[2]).length > 8192) return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+export function avatarDataUrl(value) {
+  if (!isSafeAvatar(value)) return null;
+  const sep = value.indexOf(":");
+  return "data:" + AVATAR_MIMES[value.slice(0, sep)] + ";base64," + value.slice(sep + 1);
+}
+
+export function setAvatars(map) {
+  avatars = new Map();
+  if (!map || typeof map !== "object") return;
+  for (const [code, value] of Object.entries(map)) {
+    if (isSafeAvatar(value)) avatars.set(code, value);
+  }
+}
+
 export function avatar(code) {
-  const number = Array.from(code || "").reduce((n, c) => (31 * n + c.charCodeAt(0)) >>> 0, 0) % 9;
   const span = document.createElement("span");
-  span.className = "avatar fish-" + number;
   span.setAttribute("aria-hidden", "true");
+  const custom = avatars.get(code);
+  if (custom) {
+    span.className = "avatar has-image";
+    const img = document.createElement("img");
+    img.src = avatarDataUrl(custom);
+    img.alt = "";
+    img.decoding = "async";
+    span.append(img);
+    return span;
+  }
+  const number = Array.from(code || "").reduce((n, c) => (31 * n + c.charCodeAt(0)) >>> 0, 0) % 9;
+  span.className = "avatar fish-" + number;
   return span;
 }
 

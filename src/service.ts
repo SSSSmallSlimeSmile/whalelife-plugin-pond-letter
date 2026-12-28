@@ -5,6 +5,7 @@
 
 import { createHash } from "node:crypto";
 import type { Context, MemoryEvent } from "whalelife";
+import { validateAvatar, tryValidateAvatar } from "./avatar.ts";
 import {
   decodeFriendCard,
   encodeFriendCard,
@@ -41,6 +42,7 @@ import {
   validateBody,
   validateLetterSubject,
   validateSubject,
+  verifyParsedAvatar,
   verifyParsedLetter,
   type LetterMeta,
   type ParsedLetter,
@@ -163,6 +165,8 @@ export interface SettingsInput {
   displayName?: string;
   authCode?: string;
   clearAuthCode?: boolean;
+  /** null clears the avatar; a string must be a validated raster avatar. */
+  avatar?: string | null;
   wake?: Partial<WakeSettings>;
   globalAutoSend?: boolean;
   pollIntervalMinutes?: number;
@@ -1754,6 +1758,7 @@ export class PondService {
         email: settings.email,
         displayName: settings.displayName,
         hasAuthCode: settings.authCode.length > 0,
+        ...(settings.avatar ? { avatar: settings.avatar } : {}),
         wake: settings.wake,
         globalAutoSend: state.globalAutoSend,
         pollIntervalMinutes: settings.pollIntervalMinutes,
@@ -1967,6 +1972,10 @@ export class PondService {
       if (/[\u0000-\u001f\u007f]/.test(name)) throw new Error("显示名称包含无效字符");
       next.displayName = name;
     }
+    if (input.avatar !== undefined) {
+      if (input.avatar === null) delete next.avatar;
+      else next.avatar = validateAvatar(input.avatar);
+    }
     if (input.clearAuthCode === true) next.authCode = "";
     else if (input.authCode !== undefined && input.authCode !== "") {
       if (typeof input.authCode !== "string" || input.authCode.length > 200) throw new Error("授权码格式不正确");
@@ -2142,6 +2151,7 @@ export class PondService {
               subject: "好友确认",
               body: "你好，很高兴和你做鱼友。",
               includePublicKey: true,
+              avatar: this.store.getSettings().avatar,
             });
           } catch (error) {
             this.ctx.logger.warn("自动回发好友确认失败", { error: errorMessage(error) });
@@ -2323,6 +2333,8 @@ export class PondService {
     if (state.processedLetterIds.includes(this.signedLetterKey(meta))) return;
     this.markProcessedLetter(state, meta);
     if (state.friends.some((friend) => lower(friend.email) === lower(meta.fromEmail))) return;
+    // Avatar is accepted only when it came with this signed letter; otherwise it stays absent.
+    const avatar = this.verifiedAvatar(parsed, meta.publicKey);
     const outgoing = state.outgoingRequests.find(
       (item) =>
         lower(item.email) === lower(meta.fromEmail) &&
@@ -2337,6 +2349,7 @@ export class PondService {
         publicKey: meta.publicKey,
         addedAt: isoNow(),
         autoSend: null,
+        ...(avatar ? { avatar } : {}),
       });
       state.outgoingRequests = state.outgoingRequests.filter((item) => item !== outgoing);
       const pending = state.friendRequests.find(
@@ -2369,6 +2382,7 @@ export class PondService {
       name: meta.fromName,
       publicKey: meta.publicKey,
       note: parsed.body.slice(0, 200),
+      ...(avatar ? { avatar } : {}),
       createdAt: isoNow(),
       status: "pending",
     });
@@ -2394,6 +2408,7 @@ export class PondService {
       if (state.friends.some((friend) => friend.code === meta.fromCode)) return;
       return;
     }
+    const avatar = this.verifiedAvatar(parsed, meta.publicKey);
     this.addFriend(state, {
       email: lower(meta.fromEmail),
       code: meta.fromCode,
@@ -2401,6 +2416,7 @@ export class PondService {
       publicKey: meta.publicKey,
       addedAt: isoNow(),
       autoSend: null,
+      ...(avatar ? { avatar } : {}),
     });
     state.outgoingRequests = state.outgoingRequests.filter((item) => item !== outgoing);
     for (const request of state.friendRequests) {
@@ -2417,6 +2433,13 @@ export class PondService {
     this.audit(state, "system", "好友申请已通过", meta.fromCode, meta.fromName);
   }
 
+  /** Avatar from a parsed letter, only if it validates and its signature matches the sender key. */
+  private verifiedAvatar(parsed: ParsedLetter, publicKey: string): string | undefined {
+    if (!parsed.avatar) return undefined;
+    if (!verifyParsedAvatar(parsed, publicKey)) return undefined;
+    return tryValidateAvatar(parsed.avatar);
+  }
+
   private addFriend(state: State, friend: Friend): void {
     const existing = state.friends.find(
       (item) => item.code === friend.code || lower(item.email) === lower(friend.email),
@@ -2425,6 +2448,8 @@ export class PondService {
       existing.name = friend.name;
       existing.publicKey = friend.publicKey;
       existing.email = friend.email;
+      // Only a freshly verified avatar replaces the stored one; an absent one keeps it.
+      if (friend.avatar) existing.avatar = friend.avatar;
       return;
     }
     state.friends.push(friend);
@@ -2444,6 +2469,7 @@ export class PondService {
       pondName?: string;
       members?: PondMember[];
       includePublicKey?: boolean;
+      avatar?: string;
     },
   ): Promise<{ meta: LetterMeta; messageId: string }> {
     const credentials = this.credentials();
@@ -2469,7 +2495,7 @@ export class PondService {
       sentAt: isoNow(),
       publicKey: options.includePublicKey ? identity.publicKey : undefined,
     };
-    const built = buildMailHeaders(meta, subject, body, identity.privateKey);
+    const built = buildMailHeaders(meta, subject, body, identity.privateKey, options.avatar);
     const mail: OutgoingMail = {
       fromEmail: credentials.email,
       fromName: this.displayName(),
@@ -2491,6 +2517,7 @@ export class PondService {
       subject: "好友确认",
       body: "你好，很高兴和你做鱼友。",
       includePublicKey: true,
+      avatar: this.store.getSettings().avatar,
     });
     this.audit(state, "system", "发送好友确认", toCode, toName);
   }
@@ -2561,6 +2588,7 @@ export class PondService {
         subject: "好友申请",
         body: message,
         includePublicKey: true,
+        avatar: this.store.getSettings().avatar,
       });
       draft.friendRequests.push({
         id: requestId,
@@ -2600,7 +2628,9 @@ export class PondService {
         subject: "好友确认",
         body: "你好，很高兴和你做鱼友。",
         includePublicKey: true,
+        avatar: this.store.getSettings().avatar,
       });
+      const requestAvatar = tryValidateAvatar(request.avatar);
       this.addFriend(state, {
         email: request.email,
         code: request.code,
@@ -2608,6 +2638,7 @@ export class PondService {
         publicKey: request.publicKey,
         addedAt: isoNow(),
         autoSend: null,
+        ...(requestAvatar ? { avatar: requestAvatar } : {}),
       });
       const target = state.friendRequests.find((item) => item.id === id);
       if (target) target.status = "accepted";

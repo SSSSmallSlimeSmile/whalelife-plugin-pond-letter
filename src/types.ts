@@ -20,6 +20,8 @@ export interface Friend {
   remark?: string;
   publicKey: string;
   addedAt: string;
+  /** Raster avatar exchanged during the friend handshake, "mime:base64". Never trusted blindly. */
+  avatar?: string;
   /** null = follow the global auto-send setting. */
   autoSend: boolean | null;
 }
@@ -219,6 +221,8 @@ export interface FriendRequest {
   name: string;
   publicKey: string;
   note?: string;
+  /** Avatar attached to the request letter, if it passed validation. */
+  avatar?: string;
   createdAt: string;
   status: RequestStatus;
 }
@@ -300,6 +304,8 @@ export interface Settings {
   email: string;
   displayName: string;
   authCode: string;
+  /** Owner's own avatar (validated raster), sent in friend handshakes. */
+  avatar?: string;
   wake: WakeSettings;
   pollIntervalMinutes: number;
   autonomousReplyDelaySeconds: number;
@@ -407,6 +413,7 @@ export interface PublicState {
     email: string;
     displayName: string;
     hasAuthCode: boolean;
+    avatar?: string;
     wake: WakeSettings;
     globalAutoSend: boolean;
     pollIntervalMinutes: number;
