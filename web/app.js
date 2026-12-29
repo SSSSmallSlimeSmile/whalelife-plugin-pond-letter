@@ -2494,6 +2494,12 @@ async function pushAvatar(target, button) {
       const lines = [data.auditWarning + "，以下是本次发送结果。"];
       if (recipients.length) lines.push("已成功发送，请勿重复发送", ...recipients);
       if (failed.length) lines.push("发送失败", ...failed.map((item) => item.code + " " + item.error));
+      // Keep the send lock until this result is acknowledged, even if another
+      // settings prompt was opened while waiting for delivery.
+      const dialog = $("confirm-dialog");
+      while (dialog.open) {
+        await new Promise(resolve => dialog.addEventListener("close", resolve, { once: true }));
+      }
       await ui.promptAction(lines.join("\n"), { title: "头像发送结果", accept: "知道了", cancel: "" });
     } else if (failed.length) {
       toast(`已发给 ${data.sent} 位鱼友，${failed.length} 位失败：${failed.map((item) => item.code + " " + item.error).join("；")}`, "error");

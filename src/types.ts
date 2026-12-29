@@ -26,6 +26,8 @@ export interface Friend {
   avatarSentAt?: string;
   /** One signed reply to our request may still be in flight after crossed requests. */
   pendingAcceptFor?: string;
+  /** A crossed confirmation may arrive before the sender's original request. */
+  pendingRequestId?: string;
   /** null = follow the global auto-send setting. */
   autoSend: boolean | null;
 }

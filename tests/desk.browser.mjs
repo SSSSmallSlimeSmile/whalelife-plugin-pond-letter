@@ -353,6 +353,47 @@ test("投递后写入操作记录失败时，页面单独提示并列出成功�
   await dialog.getByRole("button", { name: "知道了" }).click();
 });
 
+test("清除授权码对话框关闭后仍能查看群发成功、失败名单和勿重发提示", async (t) => {
+  const { page, files, transport } = await desk(t);
+  await page.locator("#nav-settings").click();
+  await uploadAvatar(page);
+  transport.failNextSend = new Error("模拟投递失败");
+  const save = files.config.save;
+  files.config.save = async (name, data) => {
+    if (name === "state.json") throw new Error("模拟写入失败");
+    await save(name, data);
+  };
+  const held = Promise.withResolvers();
+  await page.route("**/api/avatar-update", async route => {
+    const response = await route.fetch();
+    held.resolve({ route, response });
+  });
+  await page.locator("#avatar-sync-btn").click();
+  const { route, response } = await held.promise;
+  const data = await response.json();
+  assert.equal(data.sent, people.length - 1);
+  assert.equal(data.failed.length, 1);
+  await page.locator("#clear-auth-btn").click();
+  const dialog = page.locator("#confirm-dialog[open]");
+  await dialog.waitFor();
+  const received = page.waitForResponse("**/api/avatar-update");
+  await route.fulfill({ response });
+  await (await received).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.match(await dialog.innerText(), /清除邮箱授权码/);
+  await dialog.locator('[value="cancel"]').click();
+  await dialog.getByText("头像发送结果").waitFor({ timeout: 3000 });
+  const message = await dialog.innerText();
+  assert.match(message, /已成功发送，请勿重复发送/);
+  assert.match(message, /发送失败/);
+  assert.ok(message.includes(data.failed[0].error));
+  for (const friend of people) {
+    assert.ok(message.includes(friend.code));
+    assert.equal(transport.mailboxes.get(friend.email)?.length ?? 0, data.delivered.includes(friend.code) ? 1 : 0);
+  }
+  await dialog.getByRole("button", { name: "知道了" }).click();
+});
+
 test("浏览器回退到 PNG 时按实际格式保存头像", async (t) => {
   const { page, api } = await desk(t);
   await page.locator("#nav-settings").click();

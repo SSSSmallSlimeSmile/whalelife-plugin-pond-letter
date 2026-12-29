@@ -11,9 +11,8 @@
  */
 
 import { crc32, inflateSync } from "node:zlib";
-import { decode as decodeJpeg } from "jpeg-js";
-import { decode as decodeLossless } from "@nktkas/webp";
-import { decode as decodeLossy } from "@stacksjs/ts-webp";
+import decodeJpeg from "jpeg-js/lib/decoder.js";
+import { decodesWebp } from "./webp.ts";
 
 export type AvatarMime = "png" | "jpeg" | "webp";
 
@@ -130,7 +129,6 @@ function webpDimensions(bytes: Buffer): Dimensions | null {
       bytes.toString("latin1", 8, 12) !== "WEBP" || bytes.readUInt32LE(4) !== bytes.length - 8) return null;
   let canvas: Dimensions | null = null;
   let dims: Dimensions | null = null;
-  let lossless = false;
   for (let offset = 12; offset < bytes.length;) {
     if (offset + 8 > bytes.length) return null;
     const type = bytes.toString("latin1", offset, offset + 4);
@@ -146,7 +144,6 @@ function webpDimensions(bytes: Buffer): Dimensions | null {
       if ((tag & 1) || !(tag >> 5) || (tag >> 5) >= size - 10) return null;
       dims = [bytes.readUInt16LE(start + 6) & 0x3fff, bytes.readUInt16LE(start + 8) & 0x3fff];
     } else if (type === "VP8L") {
-      lossless = true;
       if (dims || size <= 5 || bytes[start] !== 0x2f) return null;
       const bits = bytes.readUInt32LE(start + 1);
       if (bits >>> 29) return null;
@@ -157,30 +154,27 @@ function webpDimensions(bytes: Buffer): Dimensions | null {
     offset = end + (size % 2);
   }
   if (canvas && (!dims || canvas[0] !== dims[0] || canvas[1] !== dims[1])) return null;
-  // A tolerant VP8L decoder can silently fill a truncated bitstream with zeros.
-  if (dims && !decodes(bytes, dims, lossless ? decodeLossless : decodeLossy)) return null;
-  return dims;
+  if (!dims || !validSize(dims)) return null;
+  return decodesWebp(bytes, ...dims) ? dims : null;
 }
 
-function decodes(bytes: Buffer, [width, height]: Dimensions, decode: (input: Uint8Array) => {
-  width: number; height: number; data: Uint8Array;
-}): boolean {
-  if (!width || !height || width > MAX_AVATAR_DIMENSION || height > MAX_AVATAR_DIMENSION) return false;
-  try {
-    const image = decode(new Uint8Array(bytes));
-    return image.width === width && image.height === height && image.data.length === width * height * 4;
-  } catch {
-    return false;
-  }
+function validSize([width, height]: Dimensions): boolean {
+  return width >= 1 && height >= 1 && width <= MAX_AVATAR_DIMENSION && height <= MAX_AVATAR_DIMENSION;
 }
 
 function dimensionsOf(mime: AvatarMime, bytes: Buffer): [number, number] | null {
   if (mime === "png") return pngDimensions(bytes);
   if (mime === "webp") return webpDimensions(bytes);
   const dims = jpegDimensions(bytes);
-  return dims && decodes(bytes, dims, (input) => decodeJpeg(input, {
-    useTArray: true, tolerantDecoding: false, maxMemoryUsageInMB: 8, maxResolutionInMP: 1,
-  })) ? dims : null;
+  if (!dims || !validSize(dims)) return null;
+  try {
+    const image = decodeJpeg(bytes, {
+      useTArray: true, tolerantDecoding: false, maxMemoryUsageInMB: 8, maxResolutionInMP: 1,
+    });
+    return image.width === dims[0] && image.height === dims[1] && image.data.length === dims[0] * dims[1] * 4 ? dims : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -201,8 +195,7 @@ export function validateAvatar(value: unknown): string {
   if (!bytes.length || bytes.length > MAX_AVATAR_BYTES) throw new Error("头像不能超过 8KB");
   const dims = dimensionsOf(mime, bytes);
   if (!dims) throw new Error("头像图片无效，仅支持 PNG、JPEG 或 WebP");
-  const [width, height] = dims;
-  if (width < 1 || height < 1 || width > MAX_AVATAR_DIMENSION || height > MAX_AVATAR_DIMENSION) {
+  if (!validSize(dims)) {
     throw new Error(`头像尺寸不能超过 ${MAX_AVATAR_DIMENSION}×${MAX_AVATAR_DIMENSION}`);
   }
   return `${mime}:${encoded}`;

@@ -139,6 +139,9 @@ const FOLLOWUP_SESSION_MAX_PAGES = 10;
 const POLL_LOOKBACK_MS = 24 * 60 * 60 * 1000;
 const FIRST_POLL_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_SIGNED_AGE_MS = 31 * 24 * 60 * 60 * 1000;
+// Keep the v1 signed envelope compatible. A crossed confirmation's own ID
+// identifies our request, while replyTo identifies the peer's request.
+const CROSS_ACCEPT_PREFIX = "cross_";
 const MAX_CLOCK_SKEW_MS = 24 * 60 * 60 * 1000;
 export const AUTONOMOUS_REPLY_ORIGIN_PLATFORM = "鱼塘来信";
 export const AUTONOMOUS_REPLY_ORIGIN_ACTION = "鱼塘来信自主回信";
@@ -2073,7 +2076,10 @@ export class PondService {
         state.lastPollError = undefined;
         state.processedMessageIds = [];
         state.processedLetterIds = [];
-        for (const friend of state.friends) delete friend.pendingAcceptFor;
+        for (const friend of state.friends) {
+          delete friend.pendingAcceptFor;
+          delete friend.pendingRequestId;
+        }
       }
       if (emailChanged || authCodeChanged) {
         this.cancelQueuedReplyFollowups(
@@ -2155,7 +2161,7 @@ export class PondService {
           const friend = this.liveAvatarRecipient(item);
           if (!friend) continue;
           try {
-            await this.sendAcceptMail(friend.email, friend.code, friend.name, item.replyTo);
+            await this.sendAcceptMail(friend.email, friend.code, friend.name, item.replyTo, item.crossedRequest);
           } catch (error) {
             this.ctx.logger.warn("自动回发好友确认失败", { error: errorMessage(error) });
           }
@@ -2336,7 +2342,19 @@ export class PondService {
     if (this.isCodeBlocked(state, meta.fromCode, meta.publicKey)) return;
     if (state.processedLetterIds.includes(this.signedLetterKey(meta))) return;
     this.markProcessedLetter(state, meta);
-    if (state.friends.some((friend) => lower(friend.email) === lower(meta.fromEmail))) return;
+    const existing = state.friends.find((friend) => lower(friend.email) === lower(meta.fromEmail));
+    if (existing) {
+      // A signed confirmation already created the friendship. Only its exact
+      // counterpart can consume this marker, even after dedup history expires.
+      if (existing.pendingRequestId !== meta.letterId || existing.code !== meta.fromCode ||
+          existing.publicKey !== meta.publicKey || !this.canReceiveAvatarUpdate(state, existing)) return;
+      delete existing.pendingRequestId;
+      if (Date.now() - Date.parse(existing.addedAt) > MAX_SIGNED_AGE_MS) return;
+      this.pendingAcceptMails.push({
+        email: existing.email, code: existing.code, publicKey: existing.publicKey, replyTo: meta.letterId,
+      });
+      return;
+    }
     // Avatar is accepted only when it came with this signed letter; otherwise it stays absent.
     const avatar = this.verifiedAvatar(parsed, meta.publicKey);
     const outgoing = state.outgoingRequests.find(
@@ -2365,6 +2383,7 @@ export class PondService {
       this.audit(state, "system", "同时申请自动成为鱼友", meta.fromCode, meta.fromName);
       this.pendingAcceptMails.push({
         email: meta.fromEmail, code: meta.fromCode, publicKey: meta.publicKey, replyTo: meta.letterId,
+        crossedRequest: outgoing.letterId,
       });
       return;
     }
@@ -2426,6 +2445,8 @@ export class PondService {
     }
     // Older peers did not include replyTo on ordinary friend confirmations.
     if (meta.replyTo && outgoing.letterId && meta.replyTo !== outgoing.letterId) return;
+    const pendingRequestId = meta.replyTo && meta.replyTo === outgoing.letterId &&
+      meta.letterId.startsWith(CROSS_ACCEPT_PREFIX) ? meta.letterId.slice(CROSS_ACCEPT_PREFIX.length) : "";
     const avatar = this.verifiedAvatar(parsed, meta.publicKey);
     this.addFriend(state, {
       email: lower(meta.fromEmail),
@@ -2434,6 +2455,7 @@ export class PondService {
       publicKey: meta.publicKey,
       addedAt: isoNow(),
       autoSend: null,
+      ...(/^l_[a-f0-9]{32}$/.test(pendingRequestId) ? { pendingRequestId } : {}),
       ...(avatar ? { avatar, avatarSentAt: meta.sentAt } : {}),
     });
     state.outgoingRequests = state.outgoingRequests.filter((item) => item !== outgoing);
@@ -2676,8 +2698,9 @@ export class PondService {
     return friend && this.canReceiveAvatarUpdate(state, friend) ? friend : undefined;
   }
 
-  private async sendAcceptMail(toEmail: string, toCode: string, toName: string, replyTo?: string): Promise<void> {
+  private async sendAcceptMail(toEmail: string, toCode: string, toName: string, replyTo?: string, crossedRequest?: string): Promise<void> {
     await this.sendMail("friend-accept", {
+      letterId: crossedRequest ? CROSS_ACCEPT_PREFIX + crossedRequest : undefined,
       toEmail,
       toName,
       toCode,
@@ -2689,7 +2712,7 @@ export class PondService {
     });
   }
 
-  private pendingAcceptMails: (Pick<Friend, "code" | "email" | "publicKey"> & { replyTo: string })[] = [];
+  private pendingAcceptMails: (Pick<Friend, "code" | "email" | "publicKey"> & { replyTo: string; crossedRequest?: string })[] = [];
 
   async previewFriendCard(cardText: string): Promise<{
     code: string;

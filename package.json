@@ -14,8 +14,7 @@
     "build": "node scripts/build.mjs"
   },
   "dependencies": {
-    "@nktkas/webp": "1.0.0",
-    "@stacksjs/ts-webp": "0.1.7",
+    "@dusrel/image-webp": "1.0.1",
     "imapflow": "1.0.194",
     "jpeg-js": "0.4.4",
     "mailparser": "3.7.4",
