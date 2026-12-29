@@ -260,8 +260,7 @@ test("8KB 头像折行并经过 MIME 编码和解析后仍可验签", async () =
   assert.ok(verifyParsedLetter(parsed, identity.publicKey));
 });
 
-function svc(email: string, transport: MemoryTransport) {
-  const files = new MemoryFiles();
+function svc(email: string, transport: MemoryTransport, files = new MemoryFiles()) {
   const ctx = fakeContext(files, fakeSessions());
   const store = new PondStore(ctx);
   const service = new PondService(ctx, store, transport, {});
@@ -648,7 +647,7 @@ test("群发切换邮箱后中止并报告所有未投递的鱼码", async () =>
   assert.match(result.failed[0].error, /邮箱.*未发送/);
 });
 
-async function crossedRequests(count = 1) {
+async function crossedRequests(count = 1, aliceAvatar?: string) {
   const transport = new MemoryTransport();
   const [alice, ...peers] = await Promise.all(["a", "b", "c"].slice(0, count + 1).map(async (name) => {
     const email = "fish-" + name + "@qq.com";
@@ -658,6 +657,7 @@ async function crossedRequests(count = 1) {
     return owner;
   }));
   const card = (await alice.service.publicState()).identity.friendCard;
+  if (aliceAvatar) await alice.service.updateSettings({ avatar: aliceAvatar });
   for (const peer of peers) {
     await alice.service.sendFriendRequest((await peer.service.publicState()).identity.friendCard);
     await peer.service.sendFriendRequest(card);
@@ -709,34 +709,51 @@ test("互相申请后，双方均能从匹配的确认信取得刚上传的头�
   }
 });
 
-test("确认信先到时只为本轮迟到的原申请补发一次，忽略无关申请和重放", async () => {
-  const { transport, alice, peers: [bob] } = await crossedRequests();
+async function checkDelayedOriginal(corruptAvatar: boolean) {
+  const originalAvatar = avatarOf("jpeg", JPEG);
+  const confirmedAvatar = avatarOf("png");
+  const { transport, alice, peers: [bob] } = await crossedRequests(1, originalAvatar);
   const toBob = transport.mailboxes.get("fish-b@qq.com")!;
   const toAlice = transport.mailboxes.get("fish-a@qq.com")!;
   const request = toBob.shift()!;
-  await alice.service.updateSettings({ avatar: avatarOf("png") });
+  const original = parseLetter(request);
+  assert.equal(original.avatar, originalAvatar);
+  assert.ok(verifyParsedAvatar(original, alice.store.getIdentity()!.publicKey));
+  await alice.service.updateSettings({ avatar: confirmedAvatar });
   await bob.service.updateSettings({ avatar: avatarOf("webp", WEBP) });
   await alice.service.pollNow();
+  const confirmation = toBob.at(-1)!;
+  if (corruptAvatar) confirmation.headers[AVATAR_HEADER] = "png:broken";
+  const parsedConfirmation = parseLetter(confirmation);
+  assert.ok(verifyParsedLetter(parsedConfirmation, alice.store.getIdentity()!.publicKey));
+  assert.equal(verifyParsedAvatar(parsedConfirmation, alice.store.getIdentity()!.publicKey), !corruptAvatar);
   await bob.service.pollNow();
-  assert.equal(bob.store.getState().friends[0].avatar, avatarOf("png"));
+  const before = bob.store.getState().friends[0];
+  assert.equal(before.pendingRequestId, original.meta.letterId);
+  assert.equal(before.avatar, corruptAvatar ? undefined : confirmedAvatar);
+  assert.equal(before.avatarSentAt, corruptAvatar ? undefined : parsedConfirmation.meta.sentAt);
   const identity = alice.store.getIdentity()!;
   const meta = makeMeta({
     kind: "friend-request", fromCode: identity.code, fromEmail: "fish-a@qq.com",
     toCode: bob.store.getIdentity()!.code, toEmail: "fish-b@qq.com", publicKey: identity.publicKey,
-    letterId: "unrelated-request", sentAt: new Date().toISOString(),
+    letterId: "unrelated-request", sentAt: new Date(Date.now() + 1000).toISOString(),
   });
-  const built = buildMailHeaders(meta, "好友申请", "你好", identity.privateKey);
+  const built = buildMailHeaders(meta, "好友申请", "你好", identity.privateKey, avatarOf("webp", WEBP));
   await transport.send({ email: meta.fromEmail, authCode: "x" }, {
     ...built, fromEmail: meta.fromEmail, toEmail: meta.toEmail, fromName: "甲", toName: "乙", text: "你好",
   });
   await bob.service.pollNow();
   assert.equal(toAlice.length, 1);
+  assert.deepEqual(bob.store.getState().friends[0], before);
   toBob.push({ ...request, uid: toBob.at(-1)!.uid! + 1 });
   await bob.service.pollNow();
   assert.equal(toAlice.length, 2);
+  assert.equal(parseLetter(toAlice.at(-1)!).meta.replyTo, original.meta.letterId);
   await alice.service.pollNow();
   assert.equal(alice.store.getState().friends[0].avatar, avatarOf("webp", WEBP));
-  assert.equal(bob.store.getState().friends[0].avatar, avatarOf("png"));
+  assert.equal(bob.store.getState().friends[0].avatar, corruptAvatar ? originalAvatar : confirmedAvatar);
+  assert.equal(bob.store.getState().friends[0].avatarSentAt,
+    corruptAvatar ? original.meta.sentAt : parsedConfirmation.meta.sentAt);
   for (const owner of [alice, bob]) {
     const friend = owner.store.getState().friends[0];
     assert.equal(friend.pendingAcceptFor, undefined);
@@ -746,7 +763,80 @@ test("确认信先到时只为本轮迟到的原申请补发一次，忽略无�
   toBob.push({ ...request, messageId: "<replay@pond.test>", uid: toBob.at(-1)!.uid! + 1 });
   await bob.service.pollNow();
   assert.equal(toAlice.length, 2);
+}
+
+test("确认信头像损坏时从本轮迟到的原申请恢复头像且只补发一次", async () => {
+  await checkDelayedOriginal(true);
 });
+test("确认信头像有效时，较老原申请和较新无关申请都不覆盖它", async () => {
+  await checkDelayedOriginal(false);
+});
+
+for (const retiredBy of ["remove", "block"] as const) {
+  test(`旧关系的未到原申请不能消耗新一轮申请（${retiredBy} 后重启）`, async () => {
+    const oldAvatar = avatarOf("png");
+    const aliceAvatar = avatarOf("jpeg", JPEG);
+    const bobAvatar = avatarOf("webp", WEBP);
+    const { transport, alice, peers: [firstBob] } = await crossedRequests(1, oldAvatar);
+    const toBob = transport.mailboxes.get("fish-b@qq.com")!;
+    const toAlice = transport.mailboxes.get("fish-a@qq.com")!;
+    const oldRequest = toBob.shift()!;
+    const oldId = parseLetter(oldRequest).meta.letterId;
+    await alice.service.pollNow();
+    await firstBob.service.pollNow();
+    const bobFriend = firstBob.store.getState().friends[0];
+    assert.equal(bobFriend.pendingRequestId, oldId);
+    assert.equal(bobFriend.avatar, oldAvatar);
+    await alice.service.removeFriend(firstBob.store.getIdentity()!.code);
+    if (retiredBy === "remove") await firstBob.service.removeFriend(bobFriend.code);
+    else {
+      await firstBob.service.blockFriend(bobFriend.code);
+      await firstBob.service.unblock(bobFriend.code);
+    }
+    firstBob.service.dispose();
+    const bob = svc("fish-b@qq.com", transport, firstBob.files);
+    await bob.service.init();
+    assert.equal(bob.store.getState().friends.length, 0);
+    await alice.service.updateSettings({ avatar: aliceAvatar });
+    await bob.service.updateSettings({ avatar: bobAvatar });
+    await alice.service.sendFriendRequest((await bob.service.publicState()).identity.friendCard);
+    const currentRequest = toBob.pop()!;
+    const currentId = parseLetter(currentRequest).meta.letterId;
+    await bob.service.sendFriendRequest((await alice.service.publicState()).identity.friendCard);
+    const bobRequestId = parseLetter(toAlice.at(-1)!).meta.letterId;
+    const replyOffset = toAlice.length;
+    await alice.service.pollNow();
+    const confirmation = toBob.pop()!;
+    assert.equal(parseLetter(confirmation).meta.replyTo, bobRequestId);
+
+    // Assign arrival UIDs, not send UIDs: old original, current confirmation, current original.
+    const firstUid = toBob.at(-1)!.uid! + 1;
+    toBob.push({ ...oldRequest, uid: firstUid });
+    if (retiredBy === "block") {
+      await bob.service.pollNow();
+      assert.equal(bob.store.getState().friends.length, 0);
+      assert.deepEqual(bob.store.getState().outgoingRequests.map(item => item.letterId), [bobRequestId]);
+      assert.equal(toAlice.length, replyOffset);
+    }
+    toBob.push({ ...confirmation, uid: firstUid + 1 }, { ...currentRequest, uid: firstUid + 2 });
+    await bob.service.pollNow();
+    assert.deepEqual(toAlice.slice(replyOffset).map(mail => parseLetter(mail).meta.replyTo), [currentId]);
+    await alice.service.pollNow();
+    for (const [owner, avatar] of [[alice, bobAvatar], [bob, aliceAvatar]] as const) {
+      const state = owner.store.getState();
+      assert.equal(state.friends.length, 1);
+      assert.equal(state.friends[0].avatar, avatar);
+      assert.equal(state.friends[0].pendingRequestId, undefined);
+      assert.equal(state.friends[0].pendingAcceptFor, undefined);
+      assert.equal(state.outgoingRequests.length, 0);
+    }
+    toBob.push({ ...oldRequest, uid: firstUid + 3, messageId: "<old-again@pond.test>" },
+      { ...currentRequest, uid: firstUid + 4, messageId: "<current-again@pond.test>" });
+    await bob.service.pollNow();
+    assert.equal(toAlice.length, replyOffset + 1);
+    assert.equal(bob.store.getState().friends[0].avatar, aliceAvatar);
+  });
+}
 
 test("无关确认信不能抢占互相申请，延迟到达的匹配确认也不能回退新头像", async () => {
   const { transport, alice, peers: [bob] } = await crossedRequests();

@@ -142,6 +142,7 @@ const MAX_SIGNED_AGE_MS = 31 * 24 * 60 * 60 * 1000;
 // Keep the v1 signed envelope compatible. A crossed confirmation's own ID
 // identifies our request, while replyTo identifies the peer's request.
 const CROSS_ACCEPT_PREFIX = "cross_";
+type SignedLetterId = Pick<LetterMeta, "kind" | "fromCode" | "letterId">;
 const MAX_CLOCK_SKEW_MS = 24 * 60 * 60 * 1000;
 export const AUTONOMOUS_REPLY_ORIGIN_PLATFORM = "鱼塘来信";
 export const AUTONOMOUS_REPLY_ORIGIN_ACTION = "鱼塘来信自主回信";
@@ -1475,7 +1476,10 @@ export class PondService {
     if (code) removedCodes.add(code);
     state.friends = state.friends.filter((friend) => {
       const matched = (!!code && friend.code === code) || (!!email && lower(friend.email) === email);
-      if (matched) removedCodes.add(friend.code);
+      if (matched) {
+        this.retirePendingRequest(state, friend);
+        removedCodes.add(friend.code);
+      }
       return !matched;
     });
     if (removedCodes.size) {
@@ -2265,14 +2269,22 @@ export class PondService {
     markProcessed();
   }
 
-  private signedLetterKey(meta: LetterMeta): string {
+  private signedLetterKey(meta: SignedLetterId): string {
     return `${meta.kind}:${meta.fromCode}:${meta.letterId}`;
   }
 
-  private markProcessedLetter(state: State, meta: LetterMeta): void {
+  private markProcessedLetter(state: State, meta: SignedLetterId): void {
     state.processedLetterIds.push(this.signedLetterKey(meta));
     if (state.processedLetterIds.length > MAX_PROCESSED) {
       state.processedLetterIds.splice(0, state.processedLetterIds.length - MAX_PROCESSED);
+    }
+  }
+
+  private retirePendingRequest(state: State, friend: Friend): void {
+    // The signed crossed confirmation named this unseen original. Once the friend is
+    // removed, it must not establish a new friendship against a later outgoing request.
+    if (friend.pendingRequestId) {
+      this.markProcessedLetter(state, { kind: "friend-request", fromCode: friend.code, letterId: friend.pendingRequestId });
     }
   }
 
@@ -2350,6 +2362,7 @@ export class PondService {
           existing.publicKey !== meta.publicKey || !this.canReceiveAvatarUpdate(state, existing)) return;
       delete existing.pendingRequestId;
       if (Date.now() - Date.parse(existing.addedAt) > MAX_SIGNED_AGE_MS) return;
+      this.applyNewerAvatar(state, existing, parsed);
       this.pendingAcceptMails.push({
         email: existing.email, code: existing.code, publicKey: existing.publicKey, replyTo: meta.letterId,
       });
@@ -2890,6 +2903,7 @@ export class PondService {
     await this.store.mutateState((state) => {
       const friend = state.friends.find((item) => item.code === code);
       if (!friend) throw new Error("鱼友不存在");
+      this.retirePendingRequest(state, friend);
       state.friends = state.friends.filter((item) => item.code !== code);
       for (const pond of state.ponds) pond.memberCodes = pond.memberCodes.filter((item) => item !== code);
       this.clearOwnerNotifyProgress(state, code);
