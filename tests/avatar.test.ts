@@ -5,16 +5,19 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { crc32, deflateSync } from "node:zlib";
+// @ts-expect-error nodemailer does not ship type declarations
+import nodemailer from "nodemailer";
+import { parseRawMail } from "../src/mail.ts";
 import { MAX_AVATAR_BYTES, MAX_AVATAR_DIMENSION, validateAvatar } from "../src/avatar.ts";
-import { generateIdentity } from "../src/identity.ts";
+import { generateIdentity, signText } from "../src/identity.ts";
 import {
   AVATAR_HEADER,
   AVATAR_SIG_HEADER,
   META_HEADER,
+  avatarSignPayload,
   buildMailHeaders,
-  encodeMeta,
   parseLetter,
-  validateMeta,
   verifyParsedAvatar,
   verifyParsedLetter,
   type LetterMeta,
@@ -23,28 +26,38 @@ import { PondService } from "../src/service.ts";
 import { PondStore } from "../src/store.ts";
 import { fakeContext, fakeSessions, MemoryFiles, MemoryTransport } from "./helpers.ts";
 
-const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-
-function pngOf(width: number, height: number): Buffer {
-  const bytes = Buffer.from(PNG_1X1, "base64");
-  const copy = Buffer.from(bytes);
-  copy.writeUInt32BE(width, 16);
-  copy.writeUInt32BE(height, 20);
-  return copy;
+function chunk(type: string, data: Buffer): Buffer {
+  const bytes = Buffer.alloc(data.length + 12);
+  bytes.writeUInt32BE(data.length);
+  bytes.write(type, 4);
+  data.copy(bytes, 8);
+  bytes.writeUInt32BE(crc32(bytes.subarray(4, -4)), bytes.length - 4);
+  return bytes;
 }
 
-// Minimal 1x1 JPEG (SOI, SOF0 frame, SOS, EOI) — enough for the dimension reader.
-const JPEG_1X1 = Buffer.from(
-  "ffd8ffe000104a46494600010100000100010000ffc00011080001000103012200021101031101" +
-  "ffc40014000100000000000000000000000000000009ffda0008010100000001ffd9",
-  "hex",
-);
+function pngOf(width: number, height: number, padding = 0): Buffer {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 6;
+  return Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"),
+    chunk("IHDR", header),
+    ...(padding ? [chunk("tEXt", Buffer.concat([Buffer.from("Note\0"), Buffer.alloc(padding, 65)]))] : []),
+    chunk("IDAT", deflateSync(Buffer.alloc((width * 4 + 1) * height))),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
 
-// Minimal 1x1 lossless WebP (RIFF....WEBPVP8L header + dimensions bitfield).
-const WEBP_1X1 = Buffer.from(
-  "524946462a000000574542505650384c1d0000002f00000010071011118888fe07",
-  "hex",
+const PNG_1X1 = pngOf(1, 1).toString("base64");
+// Complete 2x2 images encoded from a solid red frame.
+const JPEG = Buffer.from(
+  "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAyAP/bAEMACAQEBAQEBQUFBQUFBgYGBgYGBgYGBgYGBgcHBwgICAcHBwYGBwcICAgICQkJCAgICAkJCgoKDAwLCw4ODhERFP/EAEwAAQEAAAAAAAAAAAAAAAAAAAAGAQEBAAAAAAAAAAAAAAAAAAAGBxABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIAAIAAgMBIgACEQADEQD/2gAMAwEAAhEDEQA/AIsATX9//9k=",
+  "base64",
 );
+const WEBP = Buffer.from("UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoCAAIAAgA0JaACdLoB+AADsAD+8Oj3/yC5YXXI1/8gP+QH/ID/+PIAAAA=", "base64");
+const LOSSLESS_WEBP = Buffer.from("UklGRhwAAABXRUJQVlA4TA8AAAAvAUAAAAcQ9Y/+ByKi/wEA", "base64");
 
 function avatarOf(mime: "png" | "jpeg" | "webp", bytes: Buffer = pngOf(1, 1)): string {
   return mime + ":" + bytes.toString("base64");
@@ -68,17 +81,36 @@ function makeMeta(overrides: Partial<LetterMeta>): LetterMeta {
 
 test("头像只接受 PNG / JPEG / WebP 位图，并按声明格式核对尺寸", () => {
   assert.equal(validateAvatar(avatarOf("png")), avatarOf("png"));
-  assert.equal(validateAvatar(avatarOf("jpeg", JPEG_1X1)), avatarOf("jpeg", JPEG_1X1));
-  assert.equal(validateAvatar(avatarOf("webp", WEBP_1X1)), avatarOf("webp", WEBP_1X1));
+  assert.equal(validateAvatar(avatarOf("jpeg", JPEG)), avatarOf("jpeg", JPEG));
+  assert.equal(validateAvatar(avatarOf("webp", WEBP)), avatarOf("webp", WEBP));
+  assert.equal(validateAvatar(avatarOf("webp", LOSSLESS_WEBP)), avatarOf("webp", LOSSLESS_WEBP));
   // types are declared, not guessed: swapping the mime must fail
-  assert.throws(() => validateAvatar(avatarOf("png", JPEG_1X1)), /无效/);
-  assert.throws(() => validateAvatar(avatarOf("jpeg", WEBP_1X1)), /无效/);
+  assert.throws(() => validateAvatar(avatarOf("png", JPEG)), /无效/);
+  assert.throws(() => validateAvatar(avatarOf("jpeg", WEBP)), /无效/);
   // oversized dimensions
   assert.throws(() => validateAvatar(avatarOf("png", pngOf(MAX_AVATAR_DIMENSION + 1, 1))), /尺寸/);
   // oversized payload
   const fat = Buffer.alloc(MAX_AVATAR_BYTES + 1, 1);
   fat.set(pngOf(1, 1).subarray(0, 24));
   assert.throws(() => validateAvatar(avatarOf("png", fat)), /8KB|无效/);
+});
+
+test("拒绝截断、尾部附加数据和破损的图片结构", () => {
+  for (const [mime, bytes] of [["png", pngOf(1, 1)], ["jpeg", JPEG], ["webp", WEBP], ["webp", LOSSLESS_WEBP]] as const) {
+    for (let end = 0; end < bytes.length; end++) {
+      assert.throws(() => validateAvatar(avatarOf(mime, bytes.subarray(0, end))), /无效/);
+    }
+    assert.throws(() => validateAvatar(avatarOf(mime, Buffer.concat([bytes, Buffer.from("extra")]))), /无效/);
+  }
+  const badCrc = pngOf(1, 1);
+  badCrc[44] ^= 1;
+  const badScan = Buffer.from(JPEG);
+  badScan.writeUInt16BE(65535, badScan.indexOf(Buffer.from("ffda", "hex")) + 2);
+  const badChunk = Buffer.from(WEBP);
+  badChunk.writeUInt32LE(512, 16);
+  assert.throws(() => validateAvatar(avatarOf("png", badCrc)), /无效/);
+  assert.throws(() => validateAvatar(avatarOf("jpeg", badScan)), /无效/);
+  assert.throws(() => validateAvatar(avatarOf("webp", badChunk)), /无效/);
 });
 
 test("脚本类与伪造载荷一律拒绝", () => {
@@ -205,14 +237,27 @@ test("头像不进普通信件，坏头像不影响握手信本身", () => {
   assert.equal(verifyParsedLetter(broken, identity.publicKey), true);
 });
 
-test("长头像会折行，元数据体积仍受控", () => {
+test("8KB 头像折行并经过 MIME 编码和解析后仍可验签", async () => {
   const identity = generateIdentity();
-  // ~6KB of noise inside a valid PNG chunk would be complex; instead use a 1x1 PNG repeated in bytes?
-  // Keep it simple: verify base64url meta stays under the decodeMeta limit and avatar stays in its own header.
-  const meta = makeMeta({ publicKey: identity.publicKey });
-  const encoded = encodeMeta(meta);
-  assert.ok(encoded.length < 1000);
-  assert.equal(validateMeta(meta).kind, "friend-request");
+  const meta = makeMeta({ publicKey: identity.publicKey, fromCode: identity.code });
+  const image = pngOf(1, 1, MAX_AVATAR_BYTES - pngOf(1, 1, 1).length + 1);
+  assert.equal(image.length, MAX_AVATAR_BYTES);
+  const avatar = avatarOf("png", image);
+  const built = buildMailHeaders(meta, "好友申请", "你好", identity.privateKey, avatar);
+  const lines = built.headers[AVATAR_HEADER].split("\r\n ");
+  assert.ok(lines.length > 100 && lines.every((line) => line.length <= 76));
+  assert.equal(lines.join(""), avatar);
+  assert.ok(built.headers[META_HEADER].length < 1000);
+  const stream = nodemailer.createTransport({ streamTransport: true, buffer: true, newline: "windows" });
+  const { message } = await stream.sendMail({
+    from: meta.fromEmail, to: meta.toEmail, text: "你好", subject: built.subject, headers: built.headers,
+  });
+  const rawHeaders = message.toString("latin1").split("\r\n\r\n")[0];
+  assert.ok(rawHeaders.split("\r\n").every((line: string) => line.length <= 998));
+  const parsed = parseLetter(await parseRawMail(message));
+  assert.equal(parsed.avatar, avatar);
+  assert.ok(verifyParsedAvatar(parsed, identity.publicKey));
+  assert.ok(verifyParsedLetter(parsed, identity.publicKey));
 });
 
 function svc(email: string, transport: MemoryTransport) {
@@ -220,7 +265,7 @@ function svc(email: string, transport: MemoryTransport) {
   const ctx = fakeContext(files, fakeSessions());
   const store = new PondStore(ctx);
   const service = new PondService(ctx, store, transport, {});
-  return { service, files, store };
+  return { service, files, store, ctx };
 }
 
 test("好友握手时双向交换头像，好友卡里没有头像", async () => {
@@ -232,13 +277,15 @@ test("好友握手时双向交换头像，好友卡里没有头像", async () =>
   await alice.service.updateSettings({ email: "fish-a@qq.com", displayName: "甲", authCode: "x" });
   await bob.service.updateSettings({ email: "fish-b@qq.com", displayName: "乙", authCode: "x" });
   const aliceAvatar = avatarOf("png");
-  const bobAvatar = avatarOf("webp", WEBP_1X1);
+  const bobAvatar = avatarOf("webp", WEBP);
   await alice.service.updateSettings({ avatar: aliceAvatar });
   await bob.service.updateSettings({ avatar: bobAvatar });
   const bobState = await bob.service.publicState();
   assert.equal(bobState.settings.avatar, bobAvatar);
   // friend card does not embed the avatar
-  assert.ok(!bobState.identity.friendCard.includes(bobAvatar.slice(0, 30)));
+  const payload = JSON.parse(Buffer.from(bobState.identity.friendCard.split(".")[1], "base64url").toString());
+  assert.equal(payload.code, bobState.identity.code);
+  assert.equal("avatar" in payload, false);
   await alice.service.sendFriendRequest(bobState.identity.friendCard, "认识一下");
   await bob.service.pollNow();
   const requests = (await bob.service.publicState()).friendRequests;
@@ -339,7 +386,7 @@ async function friendPair() {
 test("头像更新信只允许 avatar-update 这类携带，且绑定类型与编号", () => {
   const identity = generateIdentity();
   const meta = makeMeta({ kind: "avatar-update", publicKey: identity.publicKey, fromCode: identity.code, letterId: "letter-uuuu" });
-  const built = buildMailHeaders(meta, "头像更新", "我换了新头像。", identity.privateKey, avatarOf("webp", WEBP_1X1));
+  const built = buildMailHeaders(meta, "头像更新", "我换了新头像。", identity.privateKey, avatarOf("webp", WEBP));
   const parsed = parseLetter({
     headers: built.headers,
     subject: built.subject,
@@ -348,7 +395,7 @@ test("头像更新信只允许 avatar-update 这类携带，且绑定类型与�
     toEmail: meta.toEmail,
   });
   assert.equal(parsed.meta.kind, "avatar-update");
-  assert.equal(parsed.avatar, avatarOf("webp", WEBP_1X1));
+  assert.equal(parsed.avatar, avatarOf("webp", WEBP));
   assert.equal(verifyParsedLetter(parsed, identity.publicKey), true);
   assert.equal(verifyParsedAvatar(parsed, identity.publicKey), true);
   // an avatar signed for friend-accept cannot be replayed onto an avatar-update with the same letter id
@@ -369,9 +416,9 @@ test("已成鱼友后可单独发头像更新信，对方更新记录且不产�
   const bobBefore = await bob.service.publicState();
   assert.equal(bobBefore.friends[0].avatar, avatarOf("png"));
   const inboxBefore = bobBefore.letters.inbox.length;
-  const fresh = avatarOf("webp", WEBP_1X1);
+  const fresh = avatarOf("webp", WEBP);
   await alice.service.updateSettings({ avatar: fresh });
-  const result = await alice.service.sendAvatarUpdate();
+  const result = await alice.service.sendAvatarUpdate({ all: true });
   assert.deepEqual(result, { sent: 1, failed: [] });
   await bob.service.pollNow();
   const bobAfter = await bob.service.publicState();
@@ -379,7 +426,7 @@ test("已成鱼友后可单独发头像更新信，对方更新记录且不产�
   assert.equal(bobAfter.letters.inbox.length, inboxBefore);
   // 可以反向：乙换头像后也能发给甲
   await bob.service.updateSettings({ avatar: avatarOf("png", pngOf(2, 2)) });
-  assert.equal((await bob.service.sendAvatarUpdate()).sent, 1);
+  assert.equal((await bob.service.sendAvatarUpdate({ all: true })).sent, 1);
   await alice.service.pollNow();
   assert.equal((await alice.service.publicState()).friends[0].avatar, avatarOf("png", pngOf(2, 2)));
 });
@@ -400,7 +447,7 @@ test("陌生人发来的头像更新信被忽略", async () => {
     sentAt: new Date().toISOString(),
     publicKey: stranger.publicKey,
   };
-  const built = buildMailHeaders(meta, "头像更新", "我换了新头像。", stranger.privateKey, avatarOf("webp", WEBP_1X1));
+  const built = buildMailHeaders(meta, "头像更新", "我换了新头像。", stranger.privateKey, avatarOf("webp", WEBP));
   await transport.send(
     { email: "fish-c@qq.com", authCode: "x" } as never,
     { fromEmail: meta.fromEmail, fromName: "陌生人", toEmail: meta.toEmail, toName: "乙", subject: built.subject, text: "我换了新头像。", headers: built.headers },
@@ -411,11 +458,36 @@ test("陌生人发来的头像更新信被忽略", async () => {
   assert.equal(after.friends[0].avatar, avatarOf("png"));
 });
 
+test("签名正确的截断图片不能覆盖头像或推进更新时间，也不阻断握手", async () => {
+  const { transport, alice, bob } = await friendPair();
+  const identity = alice.store.getIdentity()!;
+  const before = bob.store.getState().friends[0];
+  const broken = avatarOf("png", pngOf(1, 1).subarray(0, 33));
+  for (const kind of ["friend-request", "avatar-update"] as const) {
+    const meta = makeMeta({
+      kind, fromCode: identity.code, publicKey: identity.publicKey,
+      toCode: bob.store.getIdentity()!.code, sentAt: new Date(Date.now() + 1000).toISOString(),
+    });
+    const built = buildMailHeaders(meta, "头像", "你好", identity.privateKey);
+    built.headers[AVATAR_HEADER] = broken;
+    built.headers[AVATAR_SIG_HEADER] = signText(identity.privateKey, avatarSignPayload(meta, broken));
+    const mail = { ...built, fromEmail: meta.fromEmail, toEmail: meta.toEmail, fromName: "甲", toName: "乙", text: "你好" };
+    const parsed = parseLetter(mail);
+    assert.ok(verifyParsedLetter(parsed, identity.publicKey));
+    assert.equal(parsed.avatar, undefined);
+    if (kind === "avatar-update") await transport.send({ email: meta.fromEmail, authCode: "x" }, mail);
+  }
+  await bob.service.pollNow();
+  const after = bob.store.getState().friends[0];
+  assert.equal(after.avatar, before.avatar);
+  assert.equal(after.avatarSentAt, before.avatarSentAt);
+});
+
 test("被篡改的头像更新信不覆盖旧头像，重复重放也不回退新头像", async () => {
   const { transport, alice, bob } = await friendPair();
-  const fresh = avatarOf("webp", WEBP_1X1);
+  const fresh = avatarOf("webp", WEBP);
   await alice.service.updateSettings({ avatar: fresh });
-  await alice.service.sendAvatarUpdate();
+  await alice.service.sendAvatarUpdate({ all: true });
   const box = transport.mailboxes.get("fish-b@qq.com") ?? [];
   const last = box[box.length - 1];
   const tampered = JSON.parse(JSON.stringify(last));
@@ -425,45 +497,76 @@ test("被篡改的头像更新信不覆盖旧头像，重复重放也不回退�
   assert.equal((await bob.service.publicState()).friends[0].avatar, avatarOf("png"));
 
   // 再发一次正常的，然后重放那封旧的（换 messageId 绕过已处理邮件去重）
-  await alice.service.sendAvatarUpdate();
+  await alice.service.sendAvatarUpdate({ all: true });
   await bob.service.pollNow();
   assert.equal((await bob.service.publicState()).friends[0].avatar, fresh);
   const good = box[box.length - 1];
-  const replay = JSON.parse(JSON.stringify(good));
-  replay.messageId = "<replay@pond.test>";
-  replay.uid = (box[box.length - 1].uid ?? 0) + 1000;
-  box.push(replay);
-  // 回退场景：把新头像改回旧图再试图用旧信重放
-  await alice.service.updateSettings({ avatar: avatarOf("png", pngOf(2, 2)) });
-  await alice.service.sendAvatarUpdate();
+  const newer = avatarOf("png", pngOf(2, 2));
+  await alice.service.updateSettings({ avatar: newer });
+  await alice.service.sendAvatarUpdate({ all: true });
   await bob.service.pollNow();
-  assert.equal((await bob.service.publicState()).friends[0].avatar, avatarOf("png", pngOf(2, 2)));
-  // 重放旧的 fresh 信，不应把头像改回 fresh
-  box.push(JSON.parse(JSON.stringify(replay)));
+  assert.equal(bob.store.getState().friends[0].avatar, newer);
+  const uid = (box.at(-1)?.uid ?? 0) + 1;
+  box.push({ ...good, messageId: "<replay@pond.test>", uid });
   await bob.service.pollNow();
-  assert.equal((await bob.service.publicState()).friends[0].avatar, avatarOf("png", pngOf(2, 2)));
+  assert.equal(bob.store.getState().mailCursor?.lastUid, uid);
+  assert.ok(bob.store.getState().processedMessageIds.includes("<replay@pond.test>"));
+  assert.equal(bob.store.getState().friends[0].avatar, newer);
+});
+
+test("乱序更新、重启和签名信件编号淘汰后都不回退头像", async () => {
+  const { transport, alice, bob } = await friendPair();
+  const box = transport.mailboxes.get("fish-b@qq.com")!;
+  await alice.service.updateSettings({ avatar: avatarOf("webp", WEBP) });
+  await alice.service.sendAvatarUpdate({ all: true });
+  const old = box.pop()!;
+  // B repeats the handshake pixels. It must still advance the timestamp.
+  await alice.service.updateSettings({ avatar: avatarOf("png") });
+  await alice.service.sendAvatarUpdate({ all: true });
+  await bob.service.pollNow();
+  const newest = bob.store.getState().friends[0].avatarSentAt;
+  assert.ok(newest);
+  const uid = box.at(-1)!.uid! + 1;
+  box.push({ ...old, uid, messageId: "<late@pond.test>" });
+  await bob.service.pollNow();
+  assert.equal(bob.store.getState().friends[0].avatar, avatarOf("png"));
+  await bob.store.mutateState((state) => {
+    state.processedLetterIds = Array.from({ length: 5000 }, (_, i) => "other-" + i);
+  });
+  bob.service.dispose();
+  const ctx = fakeContext(bob.files, fakeSessions());
+  const store = new PondStore(ctx);
+  const restarted = new PondService(ctx, store, transport, {});
+  await restarted.init();
+  assert.equal(store.getState().friends[0].avatarSentAt, newest);
+  box.push({ ...old, uid: uid + 1, messageId: "<evicted@pond.test>" });
+  await restarted.pollNow();
+  assert.equal(store.getState().mailCursor?.lastUid, uid + 1);
+  assert.ok(store.getState().processedLetterIds.at(-1)?.startsWith("avatar-update:"));
+  assert.equal(store.getState().friends[0].avatar, avatarOf("png"));
+  restarted.dispose();
 });
 
 test("没有头像或鱼友不存在时不发信并报错", async () => {
   const { alice } = await friendPair();
   await assert.rejects(() => alice.service.sendAvatarUpdate("wl-nosuchfish1"), /鱼友不存在/);
   await alice.service.updateSettings({ avatar: null });
-  await assert.rejects(() => alice.service.sendAvatarUpdate(), /还没有头像/);
+  await assert.rejects(() => alice.service.sendAvatarUpdate({ all: true }), /还没有头像/);
 });
 
 test("头像更新发到一半时再次触发会被拒绝，不会重复发信", async () => {
   const { alice, transport } = await friendPair();
   const before = (transport.mailboxes.get("fish-b@qq.com") ?? []).length;
   transport.sendDelayMs = 30;
-  const first = alice.service.sendAvatarUpdate();
-  await assert.rejects(() => alice.service.sendAvatarUpdate(), /正在发送/);
+  const first = alice.service.sendAvatarUpdate({ all: true });
+  await assert.rejects(() => alice.service.sendAvatarUpdate({ all: true }), /正在发送/);
   assert.deepEqual(await first, { sent: 1, failed: [] });
   transport.sendDelayMs = 0;
   const after = (transport.mailboxes.get("fish-b@qq.com") ?? []).length;
   assert.equal(after - before, 1);
 });
 
-test("登录失败或限频时中止后续鱼友，不再逐封撞邮箱", async () => {
+async function twoRecipients() {
   const { transport, alice } = await friendPair();
   // second friend so there is a recipient after the failing one
   const carol = svc("fish-c@qq.com", transport);
@@ -477,10 +580,33 @@ test("登录失败或限频时中止后续鱼友，不再逐封撞邮箱", async
   await alice.service.pollNow();
   const friends = (await alice.service.publicState()).friends;
   assert.equal(friends.length, 2);
+  return { transport, alice, friends };
+}
+
+test("群发切换邮箱后中止并报告所有未投递的鱼码", async () => {
+  const { transport, alice, friends } = await twoRecipients();
+  const send = transport.send.bind(transport);
+  const senders: string[] = [];
+  transport.send = async (credentials, mail) => {
+    senders.push(credentials.email);
+    if (senders.length === 1) {
+      await alice.service.updateSettings({ email: "changed@qq.com", authCode: "new" });
+    }
+    return send(credentials, mail);
+  };
+  const result = await alice.service.sendAvatarUpdate({ all: true });
+  assert.deepEqual(senders, ["fish-a@qq.com"]);
+  assert.equal(result.sent, 1);
+  assert.deepEqual(result.failed.map((item) => item.code), [friends[1].code]);
+  assert.match(result.failed[0].error, /邮箱.*未发送/);
+});
+
+test("登录失败或限频时中止后续鱼友，不再逐封撞邮箱", async () => {
+  const { transport, alice } = await twoRecipients();
 
   const carolBefore = (transport.mailboxes.get("fish-c@qq.com") ?? []).length;
   transport.failNextSend = new Error("535 Login fail. login frequency limited");
-  const result = await alice.service.sendAvatarUpdate();
+  const result = await alice.service.sendAvatarUpdate({ all: true });
   assert.equal(result.sent, 0);
   assert.equal(result.failed.length, 2);
   assert.match(result.failed[0].error, /535/);
@@ -488,7 +614,7 @@ test("登录失败或限频时中止后续鱼友，不再逐封撞邮箱", async
   assert.equal((transport.mailboxes.get("fish-c@qq.com") ?? []).length, carolBefore);
   // 一次失败不该把状态锁死：下一轮还能正常发
   transport.failNextSend = null;
-  const retry = await alice.service.sendAvatarUpdate();
+  const retry = await alice.service.sendAvatarUpdate({ all: true });
   assert.equal(retry.sent, 2);
   assert.deepEqual(retry.failed, []);
 });
@@ -504,13 +630,9 @@ test("被拉黑或封禁的鱼友不收头像更新，指名发也不发", async
   assert.equal((await alice.service.publicState()).friends.length, 0);
 });
 
-test("网页接口的 code 不是文字时报错，不会被当成群发", async () => {
-  const files = new MemoryFiles();
-  const ctx = fakeContext(files, fakeSessions());
-  const store = new PondStore(ctx);
-  const transport = new MemoryTransport();
-  const service = new PondService(ctx, store, transport, {});
-  await service.init();
+test("网页接口必须明确指定单个鱼码或群发，空白及歧义请求零投递", async () => {
+  const { transport, alice: { service, ctx }, friends } = await twoRecipients();
+  const sends = test.mock.method(transport, "send");
   const routes = new Map<string, (req: any, res: any) => Promise<void>>();
   ctx.web = {
     page: (path: string, handler: any) => { routes.set("GET " + path, handler); return () => {}; },
@@ -533,13 +655,21 @@ test("网页接口的 code 不是文字时报错，不会被当成群发", async
     headers: { "content-type": "application/json" },
     async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)); },
   });
-  const first = makeRes();
-  await handler(req({ code: 123 }), first.res);
-  assert.equal(first.out[0].ok, false);
-  assert.match(first.out[0].error, /鱼码/);
-  // code 为 null 或缺省才表示群发
-  const second = makeRes();
-  await handler(req({ code: null }), second.res);
-  assert.match(second.out[0].error, /鱼邮箱|鱼友|头像/);
+  for (const body of [{}, { code: "" }, { code: "   " }, { code: 123 }, { code: null },
+    { all: false }, { all: "true" }, { code: "", all: true }, { code: friends[0].code, all: true }]) {
+    const { res, out } = makeRes();
+    await handler(req(body), res);
+    assert.equal(res.statusCode, 400);
+    assert.match(out[0].error, /鱼码/);
+  }
+  await assert.rejects(service.sendAvatarUpdate(" "), /鱼码/);
+  assert.equal(sends.mock.callCount(), 0);
+  const single = makeRes();
+  await handler(req({ code: " " + friends[0].code + " " }), single.res);
+  assert.equal(single.out[0].sent, 1);
+  const all = makeRes();
+  await handler(req({ all: true }), all.res);
+  assert.equal(all.out[0].sent, 2);
+  assert.equal(sends.mock.callCount(), 3);
   service.dispose();
 });

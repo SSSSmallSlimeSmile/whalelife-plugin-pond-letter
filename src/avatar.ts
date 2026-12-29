@@ -10,6 +10,8 @@
  * protocol, service and tests can share one definition.
  */
 
+import { crc32, inflateSync } from "node:zlib";
+
 export type AvatarMime = "png" | "jpeg" | "webp";
 
 export const MAX_AVATAR_BYTES = 8192;
@@ -19,60 +21,138 @@ export const MAX_AVATAR_ENCODED_LENGTH = 5 + Math.ceil(MAX_AVATAR_BYTES / 3) * 4
 
 const AVATAR_PATTERN = /^(png|jpeg|webp):([A-Za-z0-9+/]+={0,2})$/;
 
-function pngDimensions(bytes: Buffer): [number, number] | null {
-  if (bytes.length < 33) return null;
-  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  if (!bytes.subarray(0, 8).equals(signature)) return null;
-  if (bytes.readUInt32BE(8) !== 13) return null;
-  if (bytes.toString("latin1", 12, 16) !== "IHDR") return null;
-  return [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
+type Dimensions = [number, number];
+
+function pngDimensions(bytes: Buffer): Dimensions | null {
+  if (bytes.length < 33 || bytes.toString("hex", 0, 8) !== "89504e470d0a1a0a") return null;
+  const width = bytes.readUInt32BE(16);
+  const height = bytes.readUInt32BE(20);
+  const depth = bytes[24], color = bytes[25], interlace = bytes[28];
+  const channels = [1, 0, 3, 1, 2, 0, 4][color];
+  const depths = color === 3 ? [1, 2, 4, 8] : color === 0 ? [1, 2, 4, 8, 16] : [8, 16];
+  if (!channels || !depths.includes(depth) || bytes[26] || bytes[27] || interlace > 1) return null;
+  const data: Buffer[] = [];
+  let palette = false, endedData = false;
+  for (let offset = 8; offset + 12 <= bytes.length;) {
+    const size = bytes.readUInt32BE(offset);
+    const end = offset + 8 + size;
+    if (end + 4 > bytes.length || crc32(bytes.subarray(offset + 4, end)) !== bytes.readUInt32BE(end)) return null;
+    const type = bytes.toString("latin1", offset + 4, offset + 8);
+    if (offset === 8) {
+      if (type !== "IHDR" || size !== 13) return null;
+      if (!width || !height || width > MAX_AVATAR_DIMENSION || height > MAX_AVATAR_DIMENSION) return [width, height];
+    } else if (type === "PLTE") {
+      if (palette || data.length || !size || size % 3 || size > 768 || color === 0 || color === 4) return null;
+      if (color === 3 && size > 3 * (1 << depth)) return null;
+      palette = true;
+    } else if (type === "IDAT") {
+      if (endedData || (color === 3 && !palette)) return null;
+      data.push(bytes.subarray(offset + 8, end));
+    } else if (type === "IEND") {
+      if (size || end + 4 !== bytes.length || !data.length) return null;
+      // Bound decompression to the exact scanline layout, including Adam7 passes.
+      const passes = interlace
+        ? [[0,0,8,8], [4,0,8,8], [0,4,4,8], [2,0,4,4], [0,2,2,4], [1,0,2,2], [0,1,1,2]]
+        : [[0,0,1,1]];
+      const rows: number[] = [];
+      for (const [x, y, dx, dy] of passes) {
+        if (width <= x) continue;
+        const stride = 1 + Math.ceil(Math.ceil((width - x) / dx) * channels * depth / 8);
+        for (let line = y; line < height; line += dy) rows.push(stride);
+      }
+      const expected = rows.reduce((a, b) => a + b, 0);
+      try {
+        const compressed = Buffer.concat(data);
+        const result = inflateSync(compressed, { maxOutputLength: expected, info: true }) as unknown as {
+          buffer: Buffer; engine: { bytesWritten: number };
+        };
+        if (result.buffer.length !== expected || result.engine.bytesWritten !== compressed.length) return null;
+        let start = 0;
+        for (const stride of rows) {
+          if (result.buffer[start] > 4) return null;
+          start += stride;
+        }
+        return [width, height];
+      } catch {
+        return null;
+      }
+    } else {
+      if (!/^[a-z][a-zA-Z]{3}$/.test(type)) return null;
+      if (data.length) endedData = true;
+    }
+    offset = end + 4;
+  }
+  return null;
 }
 
-function jpegDimensions(bytes: Buffer): [number, number] | null {
-  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) return null;
+function jpegDimensions(bytes: Buffer): Dimensions | null {
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+  let dims: Dimensions | null = null;
+  let scanned = false;
   let offset = 2;
-  while (offset + 1 < bytes.length) {
-    if (bytes[offset] !== 0xff) return null;
-    let markerAt = offset + 1;
-    while (markerAt < bytes.length && bytes[markerAt] === 0xff) markerAt++;
-    if (markerAt >= bytes.length) return null;
-    const marker = bytes[markerAt];
-    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
-      offset = markerAt + 1;
+  while (offset < bytes.length) {
+    if (bytes[offset++] !== 0xff) return null;
+    while (bytes[offset] === 0xff) offset++;
+    const marker = bytes[offset++];
+    if (marker === 0xd9) return scanned && offset === bytes.length ? dims : null;
+    if (marker < 0xc0 || (marker >= 0xd0 && marker <= 0xd8) || offset + 2 > bytes.length) return null;
+    const size = bytes.readUInt16BE(offset);
+    const end = offset + size;
+    if (size < 2 || end > bytes.length) return null;
+    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+      if (dims || size < 11 || size !== 8 + 3 * bytes[offset + 7]) return null;
+      dims = [bytes.readUInt16BE(offset + 5), bytes.readUInt16BE(offset + 3)];
+    }
+    if (marker !== 0xda) {
+      offset = end;
       continue;
     }
-    // EOI or start of scan before any SOF: nothing decodable to measure.
-    if (marker === 0xd9 || marker === 0xda) return null;
-    if (markerAt + 3 > bytes.length) return null;
-    const length = bytes.readUInt16BE(markerAt + 1);
-    if (length < 2) return null;
-    const isSof = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
-    if (isSof) {
-      if (markerAt + 8 > bytes.length) return null;
-      return [bytes.readUInt16BE(markerAt + 6), bytes.readUInt16BE(markerAt + 4)];
+    if (!dims || size < 8 || size !== 6 + 2 * bytes[offset + 2]) return null;
+    // Scan past byte stuffing and restart markers, allowing progressive scans.
+    offset = end;
+    while (offset < bytes.length) {
+      if (bytes[offset] !== 0xff) { offset++; continue; }
+      const next = bytes[offset + 1];
+      if (next !== 0 && !(next >= 0xd0 && next <= 0xd7)) break;
+      offset += 2;
     }
-    offset = markerAt + 1 + length;
+    if (offset === end) return null;
+    scanned = true;
   }
   return null;
 }
 
-function webpDimensions(bytes: Buffer): [number, number] | null {
-  if (bytes.length < 30) return null;
-  if (bytes.toString("latin1", 0, 4) !== "RIFF" || bytes.toString("latin1", 8, 12) !== "WEBP") return null;
-  const fourcc = bytes.toString("latin1", 12, 16);
-  if (fourcc === "VP8 ") {
-    if (bytes[23] !== 0x9d || bytes[24] !== 0x01 || bytes[25] !== 0x2a) return null;
-    return [bytes.readUInt16LE(26) & 0x3fff, bytes.readUInt16LE(28) & 0x3fff];
+function webpDimensions(bytes: Buffer): Dimensions | null {
+  if (bytes.length < 26 || bytes.toString("latin1", 0, 4) !== "RIFF" ||
+      bytes.toString("latin1", 8, 12) !== "WEBP" || bytes.readUInt32LE(4) !== bytes.length - 8) return null;
+  let canvas: Dimensions | null = null;
+  let dims: Dimensions | null = null;
+  for (let offset = 12; offset < bytes.length;) {
+    if (offset + 8 > bytes.length) return null;
+    const type = bytes.toString("latin1", offset, offset + 4);
+    const size = bytes.readUInt32LE(offset + 4);
+    const start = offset + 8, end = start + size;
+    if (end > bytes.length || (size % 2 && bytes[end] !== 0)) return null;
+    if (type === "VP8X") {
+      if (offset !== 12 || size !== 10 || (bytes[start] & 0xc3) || bytes.readUIntLE(start + 1, 3)) return null;
+      canvas = [bytes.readUIntLE(start + 4, 3) + 1, bytes.readUIntLE(start + 7, 3) + 1];
+    } else if (type === "VP8 ") {
+      if (dims || size <= 10 || bytes.toString("hex", start + 3, start + 6) !== "9d012a") return null;
+      const tag = bytes.readUIntLE(start, 3);
+      if ((tag & 1) || !(tag >> 5) || (tag >> 5) >= size - 10) return null;
+      dims = [bytes.readUInt16LE(start + 6) & 0x3fff, bytes.readUInt16LE(start + 8) & 0x3fff];
+    } else if (type === "VP8L") {
+      if (dims || size <= 5 || bytes[start] !== 0x2f) return null;
+      const bits = bytes.readUInt32LE(start + 1);
+      if (bits >>> 29) return null;
+      dims = [(bits & 0x3fff) + 1, ((bits >>> 14) & 0x3fff) + 1];
+    } else if (!canvas || !["ALPH", "ICCP", "EXIF", "XMP "].includes(type) || !size) {
+      return null;
+    }
+    offset = end + (size % 2);
   }
-  if (fourcc === "VP8L") {
-    if (bytes[20] !== 0x2f) return null;
-    const bits = bytes.readUInt32LE(21);
-    return [(bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1];
-  }
-  if (fourcc === "VP8X") {
-    return [bytes.readUIntLE(24, 3) + 1, bytes.readUIntLE(27, 3) + 1];
-  }
-  return null;
+  if (canvas && (!dims || canvas[0] !== dims[0] || canvas[1] !== dims[1])) return null;
+  return dims;
 }
 
 function dimensionsOf(mime: AvatarMime, bytes: Buffer): [number, number] | null {

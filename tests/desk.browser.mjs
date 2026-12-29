@@ -296,6 +296,85 @@ test("建塘时跨搜索保留已选成员，群发可取消，二次确认后�
   assert.deepEqual([...transport.mailboxes.keys()].sort(), [peer.email, people[2].email].sort());
 });
 
+const avatarPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+async function uploadAvatar(page) {
+  const response = page.waitForResponse("**/api/settings");
+  await page.locator("#avatar-file").setInputFiles({
+    name: "fish.png", mimeType: "image/png", buffer: Buffer.from(avatarPng, "base64"),
+  });
+  assert.equal((await response).status(), 200);
+  await page.locator("#own-avatar-preview img").waitFor();
+  await page.locator("#settings-form:not([inert])").waitFor();
+}
+
+test("单独上传头像不标记设置修改，群发显式传 all，再上传保留其他未保存字段", async (t) => {
+  const { page } = await desk(t);
+  await page.locator("#nav-settings").click();
+  await uploadAvatar(page);
+  assert.equal(await page.locator("#settings-dirty").isVisible(), false);
+  const sent = page.waitForResponse("**/api/avatar-update");
+  await page.locator("#avatar-sync-btn").click();
+  const response = await sent;
+  assert.deepEqual(response.request().postDataJSON(), { all: true });
+  assert.equal((await response.json()).sent, people.length);
+  await page.locator("#set-name").fill("尚未保存");
+  await uploadAvatar(page);
+  assert.equal(await page.locator("#set-name").inputValue(), "尚未保存");
+  assert.equal(await page.locator("#settings-dirty").isVisible(), true);
+});
+
+test("浏览器回退到 PNG 时按实际格式保存头像", async (t) => {
+  const { page, api } = await desk(t);
+  await page.locator("#nav-settings").click();
+  await page.evaluate(() => {
+    const original = HTMLCanvasElement.prototype.toBlob;
+    HTMLCanvasElement.prototype.toBlob = function (callback) {
+      original.call(this, callback, "image/png");
+    };
+  });
+  await uploadAvatar(page);
+  assert.match((await api("state")).state.settings.avatar, /^png:/);
+});
+
+test("移除头像时锁定表单，响应不覆盖最新的编辑状态", async (t) => {
+  const { page } = await desk(t);
+  await page.locator("#nav-settings").click();
+  await uploadAvatar(page);
+  const held = Promise.withResolvers();
+  await page.route("**/api/settings", (route) => { held.resolve(route); });
+  await page.locator("#avatar-clear-btn").click();
+  const route = await held.promise;
+  assert.equal(route.request().postDataJSON().avatar, null);
+  assert.equal(await page.locator("#settings-form").evaluate((form) => form.inert), true);
+  // Simulate an edit already queued when the lock was acquired.
+  await page.locator("#set-name").evaluate((input) => {
+    input.value = "新输入";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await route.continue();
+  await page.locator("#avatar-clear-btn").waitFor({ state: "hidden" });
+  assert.equal(await page.locator("#set-name").inputValue(), "新输入");
+  assert.equal(await page.locator("#settings-dirty").isVisible(), true);
+  assert.equal(await page.locator("#settings-form").evaluate((form) => form.inert), false);
+});
+
+test("无图鱼友不使用已拒绝申请的旧头像，待处理申请单独显示自己的头像", async (t) => {
+  const files = await mailboxFiles();
+  const request = { ...peer, direction: "in", createdAt: peer.addedAt, avatar: "png:" + avatarPng };
+  await files.config.save("state.json", {
+    version: 1, friends: [peer], friendRequests: [
+      { ...request, id: "old", status: "rejected" },
+      { ...request, ...people[1], id: "pending", status: "pending" },
+    ],
+  });
+  const { page } = await desk(t, 1230, 806, files);
+  await page.locator("#nav-friends").click();
+  assert.equal(await page.locator("#friends-list .avatar img").count(), 0);
+  assert.match(await page.locator("#friends-list .avatar").first().getAttribute("class"), /fish-\d/);
+  assert.equal(await page.locator("#friend-requests-in .avatar img").getAttribute("src"), "data:image/png;base64," + avatarPng);
+});
+
 test("设置按用途分区，修改跨页保留，隐藏字段错误能回到来源，清除授权可取消", async (t) => {
   const { page, shot, api, transport } = await desk(t);
   await page.locator("#nav-settings").click();

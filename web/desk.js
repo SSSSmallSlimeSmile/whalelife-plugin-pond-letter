@@ -92,10 +92,9 @@ function fishNumber(code) {
   return Array.from(code || "").reduce((n, c) => (31 * n + c.charCodeAt(0)) >>> 0, 0) % 9;
 }
 
-export function avatar(code) {
+export function avatar(code, custom = avatars.get(code)) {
   const span = document.createElement("span");
   span.setAttribute("aria-hidden", "true");
-  const custom = avatars.get(code);
   const src = custom ? avatarDataUrl(custom) : null;
   if (src) {
     span.className = "avatar has-image";

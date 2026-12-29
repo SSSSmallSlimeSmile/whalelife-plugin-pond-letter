@@ -405,9 +405,6 @@ function syncAvatars() {
   for (const friend of state?.friends || []) {
     if (friend.avatar) map[friend.code] = friend.avatar;
   }
-  for (const request of state?.friendRequests || []) {
-    if (request.avatar && !map[request.code]) map[request.code] = request.avatar;
-  }
   ui.setAvatars(map);
 }
 
@@ -1252,7 +1249,7 @@ function renderFriends() {
           el("label", { class: "auto-option" }, "寄信方式", select),
           remarkForm,
           el("div", { class: "item-actions" },
-            el("button", { type: "button", class: "text-btn", text: "发我的头像", onClick: (event) => void pushAvatar(friend.code, event.currentTarget) }),
+            el("button", { type: "button", class: "text-btn", text: "发我的头像", onClick: (event) => void pushAvatar({ code: friend.code }, event.currentTarget) }),
             el("button", { type: "button", class: "text-btn", text: "举报", onClick: () => openReportPanel(friend.code) }),
             el("button", { type: "button", class: "text-btn danger", text: "移除鱼友", onClick: () => removeFriend(friend) }),
             el("button", { type: "button", class: "text-btn danger", text: "拉黑", onClick: () => blockFriend(friend) }))));
@@ -1368,7 +1365,7 @@ function renderRequestList(container, requests, incoming) {
           el(
             "div",
             { class: "request-id" },
-            ui.avatar(request.code),
+            ui.avatar(request.code, request.avatar || null),
             el(
               "div",
               { class: "item-title" },
@@ -2440,7 +2437,8 @@ async function compressAvatar(file) {
       const blob = await toBlob(type, quality);
       if (!blob || !blob.size) continue;
       if (blob.size <= MAX_AVATAR_BYTES) {
-        const mime = type === "image/webp" ? "webp" : type === "image/jpeg" ? "jpeg" : "png";
+        if (!attempts.some(([supported]) => supported === blob.type)) continue;
+        const mime = blob.type.slice("image/".length);
         const bytes = new Uint8Array(await blob.arrayBuffer());
         let binary = "";
         for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -2456,33 +2454,24 @@ async function chooseAvatar(event) {
   const file = input.files && input.files[0];
   input.value = "";
   if (!file) return;
-  const wasDirty = settingsDirty;
-  try {
+  await withSettingsLock(async () => {
     const avatar = await compressAvatar(file);
     const data = await api("/settings", { method: "POST", body: { avatar } });
-    settingsModified(wasDirty);
     applyState(data.state);
     toast("头像已保存", "ok");
-  } catch (error) {
-    settingsModified(wasDirty);
-    toast(error.message, "error");
-  }
+  });
 }
 
 async function clearOwnAvatar() {
-  const wasDirty = settingsDirty;
-  try {
+  await withSettingsLock(async () => {
     const data = await api("/settings", { method: "POST", body: { avatar: null } });
-    settingsModified(wasDirty);
     applyState(data.state);
     toast("头像已移除", "ok");
-  } catch (error) {
-    toast(error.message, "error");
-  }
+  });
 }
 
 let avatarPushInFlight = false;
-async function pushAvatar(code, button) {
+async function pushAvatar(target, button) {
   if (avatarPushInFlight) {
     toast("头像更新正在发送，请稍候", "info");
     return;
@@ -2497,11 +2486,11 @@ async function pushAvatar(code, button) {
     }
   }
   try {
-    const data = await api("/avatar-update", { method: "POST", body: code ? { code } : {} });
+    const data = await api("/avatar-update", { method: "POST", body: target });
     applyState(data.state);
     const failed = Array.isArray(data.failed) ? data.failed : [];
     if (failed.length) {
-      toast(`已发给 ${data.sent} 位鱼友，${failed.length} 位失败：${failed.map((item) => item.error).join("；")}`, "error");
+      toast(`已发给 ${data.sent} 位鱼友，${failed.length} 位失败：${failed.map((item) => item.code + " " + item.error).join("；")}`, "error");
     } else {
       toast(`头像已发给 ${data.sent} 位鱼友`, "ok");
     }
@@ -2888,8 +2877,11 @@ function bindEvents() {
   $("clear-auth-btn").addEventListener("click", clearAuthCode);
   $("all-auto-off-btn").addEventListener("click", () => setAllAutoSend(false));
   $("all-auto-on-btn").addEventListener("click", () => setAllAutoSend(true));
-  $("settings-form").addEventListener("input", () => settingsModified());
-  $("settings-form").addEventListener("change", () => settingsModified());
+  const markSettingsEdit = (event) => {
+    if (event.target !== $("avatar-file")) settingsModified();
+  };
+  $("settings-form").addEventListener("input", markSettingsEdit);
+  $("settings-form").addEventListener("change", markSettingsEdit);
   $("set-wake-notify-mode").addEventListener("change", syncOwnerNotifyFields);
   $("avatar-file").addEventListener("change", (event) => {
     event.stopPropagation();
@@ -2897,7 +2889,7 @@ function bindEvents() {
   });
   $("avatar-clear-btn").addEventListener("click", () => void clearOwnAvatar());
   const avatarSyncBtn = $("avatar-sync-btn");
-  if (avatarSyncBtn) avatarSyncBtn.addEventListener("click", (event) => void pushAvatar(undefined, event.currentTarget));
+  if (avatarSyncBtn) avatarSyncBtn.addEventListener("click", (event) => void pushAvatar({ all: true }, event.currentTarget));
 
   document.addEventListener("keydown", (event) => {
     if (event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;

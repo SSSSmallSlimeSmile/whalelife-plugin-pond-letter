@@ -22,6 +22,8 @@ export interface Friend {
   addedAt: string;
   /** Raster avatar exchanged during the friend handshake or refreshed by an avatar-update letter, "mime:base64". Never trusted blindly. */
   avatar?: string;
+  /** Signed letter timestamp, independent of the bounded letter ID history. */
+  avatarSentAt?: string;
   /** null = follow the global auto-send setting. */
   autoSend: boolean | null;
 }
@@ -223,6 +225,7 @@ export interface FriendRequest {
   note?: string;
   /** Avatar attached to the request letter, if it passed validation. */
   avatar?: string;
+  avatarSentAt?: string;
   createdAt: string;
   status: RequestStatus;
 }
