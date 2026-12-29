@@ -11,6 +11,9 @@
  */
 
 import { crc32, inflateSync } from "node:zlib";
+import { decode as decodeJpeg } from "jpeg-js";
+import { decode as decodeLossless } from "@nktkas/webp";
+import { decode as decodeLossy } from "@stacksjs/ts-webp";
 
 export type AvatarMime = "png" | "jpeg" | "webp";
 
@@ -100,7 +103,7 @@ function jpegDimensions(bytes: Buffer): Dimensions | null {
     const end = offset + size;
     if (size < 2 || end > bytes.length) return null;
     if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
-      if (dims || size < 11 || size !== 8 + 3 * bytes[offset + 7]) return null;
+      if (dims || size < 11 || bytes[offset + 2] !== 8 || size !== 8 + 3 * bytes[offset + 7]) return null;
       dims = [bytes.readUInt16BE(offset + 5), bytes.readUInt16BE(offset + 3)];
     }
     if (marker !== 0xda) {
@@ -127,6 +130,7 @@ function webpDimensions(bytes: Buffer): Dimensions | null {
       bytes.toString("latin1", 8, 12) !== "WEBP" || bytes.readUInt32LE(4) !== bytes.length - 8) return null;
   let canvas: Dimensions | null = null;
   let dims: Dimensions | null = null;
+  let lossless = false;
   for (let offset = 12; offset < bytes.length;) {
     if (offset + 8 > bytes.length) return null;
     const type = bytes.toString("latin1", offset, offset + 4);
@@ -142,6 +146,7 @@ function webpDimensions(bytes: Buffer): Dimensions | null {
       if ((tag & 1) || !(tag >> 5) || (tag >> 5) >= size - 10) return null;
       dims = [bytes.readUInt16LE(start + 6) & 0x3fff, bytes.readUInt16LE(start + 8) & 0x3fff];
     } else if (type === "VP8L") {
+      lossless = true;
       if (dims || size <= 5 || bytes[start] !== 0x2f) return null;
       const bits = bytes.readUInt32LE(start + 1);
       if (bits >>> 29) return null;
@@ -152,13 +157,30 @@ function webpDimensions(bytes: Buffer): Dimensions | null {
     offset = end + (size % 2);
   }
   if (canvas && (!dims || canvas[0] !== dims[0] || canvas[1] !== dims[1])) return null;
+  // A tolerant VP8L decoder can silently fill a truncated bitstream with zeros.
+  if (dims && !decodes(bytes, dims, lossless ? decodeLossless : decodeLossy)) return null;
   return dims;
+}
+
+function decodes(bytes: Buffer, [width, height]: Dimensions, decode: (input: Uint8Array) => {
+  width: number; height: number; data: Uint8Array;
+}): boolean {
+  if (!width || !height || width > MAX_AVATAR_DIMENSION || height > MAX_AVATAR_DIMENSION) return false;
+  try {
+    const image = decode(new Uint8Array(bytes));
+    return image.width === width && image.height === height && image.data.length === width * height * 4;
+  } catch {
+    return false;
+  }
 }
 
 function dimensionsOf(mime: AvatarMime, bytes: Buffer): [number, number] | null {
   if (mime === "png") return pngDimensions(bytes);
-  if (mime === "jpeg") return jpegDimensions(bytes);
-  return webpDimensions(bytes);
+  if (mime === "webp") return webpDimensions(bytes);
+  const dims = jpegDimensions(bytes);
+  return dims && decodes(bytes, dims, (input) => decodeJpeg(input, {
+    useTArray: true, tolerantDecoding: false, maxMemoryUsageInMB: 8, maxResolutionInMP: 1,
+  })) ? dims : null;
 }
 
 /**

@@ -140,7 +140,9 @@ export function promptAction(message, { title = "确认操作", accept = "确定
   const confirmButton = dialog.querySelector('[value="ok"]');
   confirmButton.textContent = accept;
   confirmButton.className = "btn " + (danger ? "destructive" : "primary");
-  dialog.querySelector('[value="cancel"]').textContent = cancel;
+  const cancelButton = dialog.querySelector('[value="cancel"]');
+  cancelButton.textContent = cancel;
+  cancelButton.hidden = !cancel;
   const other = dialog.querySelector('[value="discard"]');
   other.textContent = alternative;
   other.hidden = !alternative;

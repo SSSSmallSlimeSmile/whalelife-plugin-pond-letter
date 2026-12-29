@@ -324,6 +324,35 @@ test("单独上传头像不标记设置修改，群发显式传 all，再上传�
   assert.equal(await page.locator("#settings-dirty").isVisible(), true);
 });
 
+test("投递后写入操作记录失败时，页面单独提示并列出成功鱼码，不重发", async (t) => {
+  const { page, files, transport } = await desk(t);
+  await page.locator("#nav-settings").click();
+  await uploadAvatar(page);
+  const save = files.config.save;
+  files.config.save = async (name, data) => {
+    if (name === "state.json") throw new Error("模拟写入失败");
+    await save(name, data);
+  };
+  const sent = page.waitForResponse("**/api/avatar-update");
+  await page.locator("#avatar-sync-btn").click();
+  const response = await sent;
+  assert.equal(response.status(), 200);
+  const data = await response.json();
+  assert.equal(data.ok, true);
+  assert.equal(data.sent, people.length);
+  assert.deepEqual(data.failed, []);
+  const dialog = page.locator("#confirm-dialog[open]");
+  await dialog.waitFor();
+  const message = await dialog.innerText();
+  assert.match(message, /操作记录保存失败/);
+  assert.match(message, /已成功发送，请勿重复发送/);
+  for (const friend of people) {
+    assert.ok(message.includes(friend.code));
+    assert.equal(transport.mailboxes.get(friend.email).length, 1);
+  }
+  await dialog.getByRole("button", { name: "知道了" }).click();
+});
+
 test("浏览器回退到 PNG 时按实际格式保存头像", async (t) => {
   const { page, api } = await desk(t);
   await page.locator("#nav-settings").click();

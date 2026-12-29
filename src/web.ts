@@ -173,7 +173,7 @@ export async function registerWeb(ctx: Context, service: PondService): Promise<v
       throw new Error("请指定一个鱼友鱼码，或明确选择群发");
     }
     const result = await service.sendAvatarUpdate(typeof body.code === "string" ? body.code : { all: true });
-    sendJson(res, 200, { ok: true, sent: result.sent, failed: result.failed, state: await service.ownerState() });
+    sendJson(res, 200, { ok: true, ...result, state: await service.ownerState() });
   });
 
   api("friend", async (req, res) => {

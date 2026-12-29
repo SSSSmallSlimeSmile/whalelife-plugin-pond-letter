@@ -14,6 +14,7 @@ function normalizeLicense(value) {
   const text = String(value || "");
   if (/MIT-0/i.test(text)) return "MIT-0";
   if (/BSD-2-Clause/i.test(text)) return "BSD-2-Clause";
+  if (/BSD-3-Clause/i.test(text)) return "BSD-3-Clause";
   if (/\bMIT\b/i.test(text)) return "MIT";
   throw new Error(`尚未支持的第三方许可表达式：${text || "（缺失）"}`);
 }
@@ -36,7 +37,7 @@ for (const name of build.packages) {
     .filter((line) => /^\s*(portions\s+)?copyright\b/i.test(line) && !/copyright holders/i.test(line))
     .slice(0, 2)
     .map((line) => line.trim())
-    .join(" ");
+    .join(" ") || (name === "@stacksjs/ts-webp" ? manifest.author : "");
   if (!groups.has(license)) groups.set(license, { template: text.trim(), packages: [] });
   groups.get(license).packages.push({ name, version: manifest.version, copyright });
 }
@@ -48,14 +49,14 @@ const lines = [
   "",
 ];
 
-for (const license of ["MIT", "MIT-0", "BSD-2-Clause"]) {
+for (const license of ["MIT", "MIT-0", "BSD-2-Clause", "BSD-3-Clause"]) {
   const group = groups.get(license);
   if (!group) continue;
   lines.push(`## ${license}`, "");
   for (const item of group.packages) {
     lines.push(`- \`${item.name}\` ${item.version}${item.copyright ? ` — ${item.copyright}` : ""}`);
   }
-  lines.push("", "```text", group.template, "```", "");
+  lines.push("", "```text", group.template.replace(/[ \t]+$/gm, ""), "```", "");
 }
 
 await writeFile(join(root, "THIRD_PARTY_NOTICES.md"), lines.join("\n"), "utf8");

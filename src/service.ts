@@ -2073,6 +2073,7 @@ export class PondService {
         state.lastPollError = undefined;
         state.processedMessageIds = [];
         state.processedLetterIds = [];
+        for (const friend of state.friends) delete friend.pendingAcceptFor;
       }
       if (emailChanged || authCodeChanged) {
         this.cancelQueuedReplyFollowups(
@@ -2150,8 +2151,11 @@ export class PondService {
         newLetters.push(...pageLetters);
         const acceptMails = this.pendingAcceptMails.splice(0);
         for (const item of acceptMails) {
+          if (lower(this.store.getSettings().email) !== lower(pollEmail)) break;
+          const friend = this.liveAvatarRecipient(item);
+          if (!friend) continue;
           try {
-            await this.sendAcceptMail(item.toEmail, item.toCode, item.toName);
+            await this.sendAcceptMail(friend.email, friend.code, friend.name, item.replyTo);
           } catch (error) {
             this.ctx.logger.warn("自动回发好友确认失败", { error: errorMessage(error) });
           }
@@ -2349,6 +2353,7 @@ export class PondService {
         publicKey: meta.publicKey,
         addedAt: isoNow(),
         autoSend: null,
+        pendingAcceptFor: outgoing.letterId,
         ...(avatar ? { avatar, avatarSentAt: meta.sentAt } : {}),
       });
       state.outgoingRequests = state.outgoingRequests.filter((item) => item !== outgoing);
@@ -2358,7 +2363,9 @@ export class PondService {
       if (pending) pending.status = "accepted";
       this.trimHandledRequests(state);
       this.audit(state, "system", "同时申请自动成为鱼友", meta.fromCode, meta.fromName);
-      this.pendingAcceptMails.push({ toEmail: meta.fromEmail, toCode: meta.fromCode, toName: meta.fromName });
+      this.pendingAcceptMails.push({
+        email: meta.fromEmail, code: meta.fromCode, publicKey: meta.publicKey, replyTo: meta.letterId,
+      });
       return;
     }
     if (
@@ -2376,6 +2383,7 @@ export class PondService {
     }
     state.friendRequests.push({
       id: randomId("r_"),
+      letterId: meta.letterId,
       direction: "in",
       email: lower(meta.fromEmail),
       code: meta.fromCode,
@@ -2405,9 +2413,19 @@ export class PondService {
         item.publicKey === meta.publicKey,
     );
     if (!outgoing) {
-      if (state.friends.some((friend) => friend.code === meta.fromCode)) return;
+      // Crossed requests already established the friend. Only consume the signed
+      // reply to our own request, once, without reopening the friendship.
+      if (!meta.replyTo) return;
+      const friend = state.friends.find((item) =>
+        item.pendingAcceptFor === meta.replyTo && item.code === meta.fromCode &&
+        item.publicKey === meta.publicKey && lower(item.email) === lower(meta.fromEmail));
+      if (!friend || Date.now() - Date.parse(friend.addedAt) > MAX_SIGNED_AGE_MS) return;
+      delete friend.pendingAcceptFor;
+      this.applyNewerAvatar(state, friend, parsed);
       return;
     }
+    // Older peers did not include replyTo on ordinary friend confirmations.
+    if (meta.replyTo && outgoing.letterId && meta.replyTo !== outgoing.letterId) return;
     const avatar = this.verifiedAvatar(parsed, meta.publicKey);
     this.addFriend(state, {
       email: lower(meta.fromEmail),
@@ -2452,9 +2470,13 @@ export class PondService {
         item.code === meta.fromCode &&
         item.publicKey === meta.publicKey,
     );
-    if (!friend) return;
+    if (friend) this.applyNewerAvatar(state, friend, parsed);
+  }
+
+  private applyNewerAvatar(state: State, friend: Friend, parsed: ParsedLetter): void {
+    const meta = parsed.meta;
     if (friend.avatarSentAt && Date.parse(meta.sentAt) <= Date.parse(friend.avatarSentAt)) return;
-    const avatar = this.verifiedAvatar(parsed, meta.publicKey);
+    const avatar = this.verifiedAvatar(parsed, friend.publicKey);
     if (!avatar) return;
     // A newer letter with identical pixels still supersedes intermediate updates.
     friend.avatarSentAt = meta.sentAt;
@@ -2554,7 +2576,12 @@ export class PondService {
    * hammering the mailbox, and each recipient is re-checked against the live state
    * right before its letter goes out.
    */
-  async sendAvatarUpdate(target: string | { all: true }): Promise<{ sent: number; failed: { code: string; error: string }[] }> {
+  async sendAvatarUpdate(target: string | { all: true }): Promise<{
+    sent: number;
+    delivered: string[];
+    failed: { code: string; error: string }[];
+    auditWarning?: string;
+  }> {
     const code = typeof target === "string" ? target.trim() : undefined;
     if (!code && (typeof target !== "object" || target?.all !== true || Object.keys(target).length !== 1)) {
       throw new Error("请指定一个鱼友鱼码，或明确选择群发");
@@ -2577,7 +2604,6 @@ export class PondService {
     });
     if (!targets.length) throw new Error("还没有可以发送的鱼友");
     this.avatarUpdating = true;
-    let sent = 0;
     const failed: { code: string; error: string }[] = [];
     const delivered: string[] = [];
     try {
@@ -2589,9 +2615,8 @@ export class PondService {
           break;
         }
         const snapshot = targets[index];
-        const liveState = this.store.getState();
-        const friend = liveState.friends.find((item) => item.code === snapshot.code);
-        if (!friend || !this.canReceiveAvatarUpdate(liveState, friend)) {
+        const friend = this.liveAvatarRecipient(snapshot);
+        if (!friend) {
           failed.push({ code: snapshot.code, error: "鱼友已移除或被拉黑，未发送" });
           continue;
         }
@@ -2605,7 +2630,6 @@ export class PondService {
             includePublicKey: true,
             avatar,
           });
-          sent++;
           delivered.push(friend.code);
         } catch (error) {
           const message = errorMessage(error);
@@ -2618,10 +2642,9 @@ export class PondService {
           }
         }
       }
-    } finally {
-      this.avatarUpdating = false;
-    }
-    if (delivered.length || failed.length) {
+      const result = { sent: delivered.length, delivered, failed };
+      // SMTP has already completed. A local audit error must not invite a resend.
+      let auditWarning: string | undefined;
       await this.store.mutateState((draft) => {
         for (const friendCode of delivered) {
           const friend = draft.friends.find((item) => item.code === friendCode);
@@ -2630,9 +2653,14 @@ export class PondService {
         for (const item of failed) {
           this.audit(draft, "owner", "头像更新失败", item.code, item.error);
         }
+      }).catch((error) => {
+        auditWarning = "本机操作记录保存失败";
+        this.ctx.logger.warn(auditWarning, { error: errorMessage(error) });
       });
+      return { ...result, auditWarning };
+    } finally {
+      this.avatarUpdating = false;
     }
-    return { sent, failed };
   }
 
   /** A friend may receive an avatar update only if still a friend and not blocked/sanctioned. */
@@ -2641,11 +2669,19 @@ export class PondService {
     return !this.isCodeBlocked(state, friend.code, friend.publicKey);
   }
 
-  private async sendAcceptMail(toEmail: string, toCode: string, toName: string): Promise<void> {
+  private liveAvatarRecipient(snapshot: Pick<Friend, "code" | "email" | "publicKey">): Friend | undefined {
+    const state = this.store.getState();
+    const friend = state.friends.find((item) => item.code === snapshot.code &&
+      item.publicKey === snapshot.publicKey && lower(item.email) === lower(snapshot.email));
+    return friend && this.canReceiveAvatarUpdate(state, friend) ? friend : undefined;
+  }
+
+  private async sendAcceptMail(toEmail: string, toCode: string, toName: string, replyTo?: string): Promise<void> {
     await this.sendMail("friend-accept", {
       toEmail,
       toName,
       toCode,
+      replyTo,
       subject: "好友确认",
       body: "你好，很高兴和你做鱼友。",
       includePublicKey: true,
@@ -2653,7 +2689,7 @@ export class PondService {
     });
   }
 
-  private pendingAcceptMails: { toEmail: string; toCode: string; toName: string }[] = [];
+  private pendingAcceptMails: (Pick<Friend, "code" | "email" | "publicKey"> & { replyTo: string })[] = [];
 
   async previewFriendCard(cardText: string): Promise<{
     code: string;
@@ -2712,7 +2748,7 @@ export class PondService {
       ) {
         throw new Error("已经存在与这位鱼友的待处理申请");
       }
-      await this.sendMail("friend-request", {
+      const { meta } = await this.sendMail("friend-request", {
         toEmail: card.email,
         toName: card.name,
         toCode: card.code,
@@ -2733,6 +2769,7 @@ export class PondService {
         status: "pending",
       });
       draft.outgoingRequests.push({
+        letterId: meta.letterId,
         email: lower(card.email),
         code: card.code,
         name: card.name,
@@ -2752,7 +2789,7 @@ export class PondService {
       }
       if (state.blocked.includes(lower(request.email))) throw new Error("该邮箱已在黑名单中");
       if (this.isCodeBlocked(state, request.code, request.publicKey)) throw new Error("该鱼已被拉黑或处于生效封禁中");
-      await this.sendAcceptMail(request.email, request.code, request.name);
+      await this.sendAcceptMail(request.email, request.code, request.name, request.letterId);
       const requestAvatar = tryValidateAvatar(request.avatar);
       this.addFriend(state, {
         email: request.email,

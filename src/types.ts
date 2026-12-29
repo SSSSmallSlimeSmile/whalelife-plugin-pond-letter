@@ -24,6 +24,8 @@ export interface Friend {
   avatar?: string;
   /** Signed letter timestamp, independent of the bounded letter ID history. */
   avatarSentAt?: string;
+  /** One signed reply to our request may still be in flight after crossed requests. */
+  pendingAcceptFor?: string;
   /** null = follow the global auto-send setting. */
   autoSend: boolean | null;
 }
@@ -217,6 +219,7 @@ export type RequestStatus = "pending" | "accepted" | "rejected";
 
 export interface FriendRequest {
   id: string;
+  letterId?: string;
   direction: "in" | "out";
   email: string;
   code: string;
@@ -334,6 +337,7 @@ export interface State {
   processedLetterIds: string[];
   globalAutoSend: boolean;
   outgoingRequests: {
+    letterId?: string;
     email: string;
     code: string;
     name: string;

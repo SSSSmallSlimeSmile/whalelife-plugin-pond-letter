@@ -419,7 +419,9 @@ test("已成鱼友后可单独发头像更新信，对方更新记录且不产�
   const fresh = avatarOf("webp", WEBP);
   await alice.service.updateSettings({ avatar: fresh });
   const result = await alice.service.sendAvatarUpdate({ all: true });
-  assert.deepEqual(result, { sent: 1, failed: [] });
+  assert.equal(result.sent, 1);
+  assert.deepEqual(result.failed, []);
+  assert.equal(result.auditWarning, undefined);
   await bob.service.pollNow();
   const bobAfter = await bob.service.publicState();
   assert.equal(bobAfter.friends[0].avatar, fresh);
@@ -458,30 +460,44 @@ test("陌生人发来的头像更新信被忽略", async () => {
   assert.equal(after.friends[0].avatar, avatarOf("png"));
 });
 
-test("签名正确的截断图片不能覆盖头像或推进更新时间，也不阻断握手", async () => {
-  const { transport, alice, bob } = await friendPair();
-  const identity = alice.store.getIdentity()!;
-  const before = bob.store.getState().friends[0];
-  const broken = avatarOf("png", pngOf(1, 1).subarray(0, 33));
-  for (const kind of ["friend-request", "avatar-update"] as const) {
-    const meta = makeMeta({
-      kind, fromCode: identity.code, publicKey: identity.publicKey,
-      toCode: bob.store.getIdentity()!.code, sentAt: new Date(Date.now() + 1000).toISOString(),
-    });
-    const built = buildMailHeaders(meta, "头像", "你好", identity.privateKey);
-    built.headers[AVATAR_HEADER] = broken;
-    built.headers[AVATAR_SIG_HEADER] = signText(identity.privateKey, avatarSignPayload(meta, broken));
-    const mail = { ...built, fromEmail: meta.fromEmail, toEmail: meta.toEmail, fromName: "甲", toName: "乙", text: "你好" };
-    const parsed = parseLetter(mail);
-    assert.ok(verifyParsedLetter(parsed, identity.publicKey));
-    assert.equal(parsed.avatar, undefined);
-    if (kind === "avatar-update") await transport.send({ email: meta.fromEmail, authCode: "x" }, mail);
-  }
-  await bob.service.pollNow();
-  const after = bob.store.getState().friends[0];
-  assert.equal(after.avatar, before.avatar);
-  assert.equal(after.avatarSentAt, before.avatarSentAt);
-});
+const badPrecision = Buffer.from(JPEG);
+badPrecision[badPrecision.indexOf(Buffer.from("ffc0", "hex")) + 4] = 0;
+const shortVp8l = Buffer.from(LOSSLESS_WEBP.subarray(0, 26));
+shortVp8l.writeUInt32LE(18, 4);
+shortVp8l.writeUInt32LE(6, 16);
+
+for (const [format, broken] of [
+  ["PNG", avatarOf("png", pngOf(1, 1).subarray(0, 33))],
+  ["JPEG", avatarOf("jpeg", badPrecision)],
+  ["WebP", avatarOf("webp", shortVp8l)],
+] as const) {
+  test(`已签名的损坏 ${format} 不能覆盖头像或推进时间，也不阻断握手`, async () => {
+    const { transport, alice, bob } = await friendPair();
+    const identity = alice.store.getIdentity()!;
+    const before = bob.store.getState().friends[0];
+    await assert.rejects(alice.service.updateSettings({ avatar: broken }), /无效/);
+    assert.equal(alice.store.getSettings().avatar, avatarOf("png"));
+    for (const kind of ["friend-request", "avatar-update"] as const) {
+      const meta = makeMeta({
+        kind, fromCode: identity.code, publicKey: identity.publicKey,
+        toCode: bob.store.getIdentity()!.code, sentAt: new Date(Date.now() + 1000).toISOString(),
+      });
+      const built = buildMailHeaders(meta, "头像", "你好", identity.privateKey);
+      built.headers[AVATAR_HEADER] = broken;
+      built.headers[AVATAR_SIG_HEADER] = signText(identity.privateKey, avatarSignPayload(meta, broken));
+      const mail = { ...built, fromEmail: meta.fromEmail, toEmail: meta.toEmail, fromName: "甲", toName: "乙", text: "你好" };
+      const parsed = parseLetter(mail);
+      assert.ok(verifyParsedLetter(parsed, identity.publicKey));
+      assert.equal(parsed.avatar, undefined);
+      if (kind === "avatar-update") await transport.send({ email: meta.fromEmail, authCode: "x" }, mail);
+    }
+    await bob.service.pollNow();
+    const after = bob.store.getState().friends[0];
+    assert.equal(after.avatar, before.avatar);
+    assert.equal(after.avatarSentAt, before.avatarSentAt);
+    assert.ok(bob.store.getState().processedLetterIds.includes("avatar-update:" + identity.code + ":letter-0001"));
+  });
+}
 
 test("被篡改的头像更新信不覆盖旧头像，重复重放也不回退新头像", async () => {
   const { transport, alice, bob } = await friendPair();
@@ -560,7 +576,10 @@ test("头像更新发到一半时再次触发会被拒绝，不会重复发信",
   transport.sendDelayMs = 30;
   const first = alice.service.sendAvatarUpdate({ all: true });
   await assert.rejects(() => alice.service.sendAvatarUpdate({ all: true }), /正在发送/);
-  assert.deepEqual(await first, { sent: 1, failed: [] });
+  const result = await first;
+  assert.equal(result.sent, 1);
+  assert.deepEqual(result.failed, []);
+  assert.deepEqual(result.delivered, [alice.store.getState().friends[0].code]);
   transport.sendDelayMs = 0;
   const after = (transport.mailboxes.get("fish-b@qq.com") ?? []).length;
   assert.equal(after - before, 1);
@@ -599,6 +618,114 @@ test("群发切换邮箱后中止并报告所有未投递的鱼码", async () =>
   assert.equal(result.sent, 1);
   assert.deepEqual(result.failed.map((item) => item.code), [friends[1].code]);
   assert.match(result.failed[0].error, /邮箱.*未发送/);
+});
+
+async function crossedRequests(count = 1) {
+  const transport = new MemoryTransport();
+  const [alice, ...peers] = await Promise.all(["a", "b", "c"].slice(0, count + 1).map(async (name) => {
+    const email = "fish-" + name + "@qq.com";
+    const owner = svc(email, transport);
+    await owner.service.init();
+    await owner.service.updateSettings({ email, authCode: "x", displayName: name });
+    return owner;
+  }));
+  const card = (await alice.service.publicState()).identity.friendCard;
+  for (const peer of peers) {
+    await alice.service.sendFriendRequest((await peer.service.publicState()).identity.friendCard);
+    await peer.service.sendFriendRequest(card);
+  }
+  return { transport, alice, peers };
+}
+
+for (const action of ["切换邮箱", "拉黑", "移除"] as const) {
+  test(`自动确认第一封发出期间${action}，不再向第二位鱼友投递`, async () => {
+    const { transport, alice, peers } = await crossedRequests(2);
+    const code = peers[1].store.getIdentity()!.code;
+    const send = transport.send.bind(transport);
+    const recipients: string[] = [];
+    transport.send = async (credentials, mail) => {
+      recipients.push(mail.toEmail);
+      if (recipients.length === 1) {
+        const avatar = avatarOf("png");
+        if (action === "切换邮箱") {
+          await alice.service.updateSettings({ email: "changed@qq.com", authCode: "new", avatar });
+        } else {
+          await alice.service.updateSettings({ avatar });
+          if (action === "拉黑") await alice.service.blockFriend(code);
+          else await alice.service.removeFriend(code);
+        }
+      }
+      return send(credentials, mail);
+    };
+    await alice.service.pollNow();
+    assert.deepEqual(recipients, ["fish-b@qq.com"]);
+    assert.equal(transport.mailboxes.get("fish-b@qq.com")!.length, 2);
+    assert.equal(transport.mailboxes.get("fish-c@qq.com")!.length, 1);
+    if (action === "拉黑") assert.ok(alice.store.getState().blocked.includes("fish-c@qq.com"));
+    if (action === "切换邮箱") assert.equal(alice.store.getSettings().email, "changed@qq.com");
+  });
+}
+
+test("互相申请后，双方均能从匹配的确认信取得刚上传的头像", async () => {
+  const { alice, peers: [bob] } = await crossedRequests();
+  await alice.service.updateSettings({ avatar: avatarOf("png") });
+  await bob.service.updateSettings({ avatar: avatarOf("webp", WEBP) });
+  await alice.service.pollNow();
+  await bob.service.pollNow();
+  await alice.service.pollNow();
+  assert.equal(alice.store.getState().friends[0].avatar, avatarOf("webp", WEBP));
+  assert.equal(bob.store.getState().friends[0].avatar, avatarOf("png"));
+  for (const owner of [alice, bob]) {
+    assert.equal(owner.store.getState().friends[0].pendingAcceptFor, undefined);
+    assert.equal(owner.store.getState().outgoingRequests.length, 0);
+  }
+});
+
+test("无关确认信不能抢占互相申请，延迟到达的匹配确认也不能回退新头像", async () => {
+  const { transport, alice, peers: [bob] } = await crossedRequests();
+  const identity = bob.store.getIdentity()!;
+  await alice.service.pollNow();
+  const pending = alice.store.getState().friends[0].pendingAcceptFor;
+  assert.ok(pending);
+  const meta = makeMeta({
+    kind: "friend-accept", fromCode: identity.code, fromEmail: "fish-b@qq.com",
+    toCode: alice.store.getIdentity()!.code, toEmail: "fish-a@qq.com", publicKey: identity.publicKey,
+    replyTo: "unrelated-letter", sentAt: new Date().toISOString(),
+  });
+  const built = buildMailHeaders(meta, "好友确认", "你好", identity.privateKey, avatarOf("jpeg", JPEG));
+  await transport.send({ email: meta.fromEmail, authCode: "x" }, {
+    ...built, fromEmail: meta.fromEmail, toEmail: meta.toEmail, fromName: "乙", toName: "甲", text: "你好",
+  });
+  await alice.service.pollNow();
+  assert.equal(alice.store.getState().friends[0].avatar, undefined);
+  assert.equal(alice.store.getState().friends[0].pendingAcceptFor, pending);
+  await bob.service.updateSettings({ avatar: avatarOf("png") });
+  await bob.service.pollNow();
+  const box = transport.mailboxes.get("fish-a@qq.com")!;
+  const delayed = box.pop()!;
+  const newest = avatarOf("webp", WEBP);
+  await bob.service.updateSettings({ avatar: newest });
+  await bob.service.sendAvatarUpdate({ all: true });
+  await alice.service.pollNow();
+  box.push({ ...delayed, uid: box.at(-1)!.uid! + 1 });
+  await alice.service.pollNow();
+  assert.equal(alice.store.getState().friends[0].avatar, newest);
+  assert.equal(alice.store.getState().friends[0].pendingAcceptFor, undefined);
+});
+
+test("部分投递成功后操作记录保存失败，仍按鱼码区分已投递和失败", async () => {
+  const { alice, transport, friends } = await twoRecipients();
+  transport.failNextSend = new Error("临时发送失败");
+  const save = alice.files.config.save;
+  alice.files.config.save = async (name, data) => {
+    if (name === "state.json") throw new Error("模拟写入失败");
+    await save(name, data);
+  };
+  const result = await alice.service.sendAvatarUpdate({ all: true });
+  assert.equal(result.sent, 1);
+  assert.deepEqual(result.delivered, [friends[1].code]);
+  assert.deepEqual(result.failed.map((item) => item.code), [friends[0].code]);
+  assert.match(result.auditWarning!, /操作记录保存失败/);
 });
 
 test("登录失败或限频时中止后续鱼友，不再逐封撞邮箱", async () => {
